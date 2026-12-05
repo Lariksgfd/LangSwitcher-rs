@@ -130,8 +130,9 @@ pub fn run() -> i32 {
 
     let original = layout_of_window(test_window);
     log::info!(
-        "hooktest original layout: {}; layouts: EN={}, RU={}, UA={}",
+        "hooktest original layout: {} @ {}; layouts: EN={}, RU={}, UA={}",
         lang_of(original).label(),
+        hkl_hex(original),
         layouts.en.is_some(),
         layouts.ru.is_some(),
         layouts.uk.is_some()
@@ -175,8 +176,21 @@ pub fn run() -> i32 {
     wait_for_workers(Duration::from_millis(1000));
 
     if !original.is_none() {
-        let _ = apply_layout_blocking(original, Some(test_window));
-        log::info!("hooktest restore original: {}", lang_of(original).label());
+        let applied = apply_layout_blocking(original, Some(test_window));
+        let now = layout_of_window(test_window);
+        let restored = now == original;
+        log::info!(
+            "hooktest restore original: {} (apply={}, got={} @ {}, want={} @ {})",
+            if restored { "PASS" } else { "FAIL" },
+            applied,
+            lang_of(now).label(),
+            hkl_hex(now),
+            lang_of(original).label(),
+            hkl_hex(original)
+        );
+        if !restored {
+            context.fails.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     let fails = context.fails.load(Ordering::Acquire);
@@ -581,12 +595,18 @@ fn run_steps(context: &HookTestContext, layouts: &LayoutSet, original: Hkl) {
     if original.is_none() {
         return;
     }
-    let _ = apply_layout_blocking(original, Some(window));
+    let applied = apply_layout_blocking(original, Some(window));
     thread::sleep(Duration::from_millis(200));
-    let restored = lang_of(layout_of_window(window)) == lang_of(original);
+    let now = layout_of_window(window);
+    let restored = now == original;
     log::info!(
-        "hooktest restore: {}",
-        if restored { "PASS" } else { "FAIL" }
+        "hooktest restore: {} (apply={}, got={} @ {}, want={} @ {})",
+        if restored { "PASS" } else { "FAIL" },
+        applied,
+        lang_of(now).label(),
+        hkl_hex(now),
+        lang_of(original).label(),
+        hkl_hex(original)
     );
     if !restored {
         context.fails.fetch_add(1, Ordering::AcqRel);

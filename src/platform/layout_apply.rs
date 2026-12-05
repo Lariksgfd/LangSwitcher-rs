@@ -6,7 +6,8 @@
 //! своему потоку и сразу возвращается. Проверка точного `HKL` и fallback
 //! `wParam=0` выполняются в worker-потоке с номером поколения: новый запрос
 //! или restore отменяет старый worker до того, как тот успеет отправить
-//! fallback.
+//! fallback. Перед fallback дополнительно проверяется, что foreground и
+//! focus-hwnd не изменились.
 //!
 //! `apply_layout_blocking` с теми же проверками оставлен для `--selftest` и
 //! `--hooktest`, где блокировка допустима и нужен синхронный результат.
@@ -52,6 +53,64 @@ struct WorkerPool {
     retired: Vec<WorkerEntry>,
 }
 
+/// Тестируемый seam вокруг Win32-постинга и проверки раскладки.
+trait LayoutIo {
+    fn post(&self, target: Hkl, request: u32);
+    fn verify(&self, target: Hkl, generation: u64) -> bool;
+    fn is_target_current(&self) -> bool;
+}
+
+/// Продакшн-реализация: captured foreground/focus и Win32 post/verify.
+struct Win32LayoutIo {
+    foreground_raw: isize,
+    focus_raw: isize,
+    thread_id: u32,
+}
+
+impl Win32LayoutIo {
+    fn new(foreground: HWND, focus: HWND, thread_id: u32) -> Self {
+        Self {
+            foreground_raw: foreground.0 as isize,
+            focus_raw: focus.0 as isize,
+            thread_id,
+        }
+    }
+
+    fn foreground(&self) -> HWND {
+        HWND(self.foreground_raw as *mut c_void)
+    }
+
+    fn focus(&self) -> HWND {
+        HWND(self.focus_raw as *mut c_void)
+    }
+}
+
+impl LayoutIo for Win32LayoutIo {
+    fn post(&self, target: Hkl, request: u32) {
+        post_request(self.foreground(), self.focus(), target, request);
+    }
+
+    fn verify(&self, target: Hkl, generation: u64) -> bool {
+        verify_exact(self.thread_id, target, generation)
+    }
+
+    fn is_target_current(&self) -> bool {
+        let foreground = self.foreground();
+        if unsafe { GetForegroundWindow() } != foreground {
+            return false;
+        }
+
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetGUIThreadInfo(self.thread_id, &mut info) }.is_err() {
+            return false;
+        }
+        info.hwndFocus == self.focus()
+    }
+}
+
 /// Раскладка окна; `Hkl::NONE`, если окно или поток недоступны.
 pub fn layout_of_window(window: HWND) -> Hkl {
     if window.is_invalid() {
@@ -77,17 +136,18 @@ pub fn request_layout(target: Hkl, window: Option<HWND>) -> bool {
     if target.is_none() {
         return false;
     }
-    let Some((foreground, thread_id)) = resolve_target(window) else {
+    let Some((foreground, focus, thread_id)) = resolve_target(window) else {
         return false;
     };
+    let io = Win32LayoutIo::new(foreground, focus, thread_id);
 
     let _request = lock_request();
     let generation = next_generation();
     log::info!("request: {} -> tid {thread_id}", lang_of(target).label());
-    post_request(foreground, thread_id, target, INPUTLANGCHANGE_SYSCHARSET);
+    io.post(target, INPUTLANGCHANGE_SYSCHARSET);
     let _ = unsafe { ActivateKeyboardLayout(target.to_win32(), KLF_SETFORPROCESS) };
 
-    let spawned = spawn_verify(target, foreground, thread_id, generation);
+    let spawned = spawn_verify(io, target, generation);
     handle_spawn_result(spawned)
 }
 
@@ -99,37 +159,31 @@ pub fn apply_layout_blocking(target: Hkl, window: Option<HWND>) -> bool {
     if target.is_none() {
         return false;
     }
-    let Some((foreground, thread_id)) = resolve_target(window) else {
+    let Some((foreground, focus, thread_id)) = resolve_target(window) else {
         return false;
     };
+    let io = Win32LayoutIo::new(foreground, focus, thread_id);
 
     let generation = {
         let _request = lock_request();
         let generation = next_generation();
         log::info!("apply: {} -> tid {thread_id}", lang_of(target).label());
-        post_request(foreground, thread_id, target, INPUTLANGCHANGE_SYSCHARSET);
+        io.post(target, INPUTLANGCHANGE_SYSCHARSET);
         let _ = unsafe { ActivateKeyboardLayout(target.to_win32(), KLF_SETFORPROCESS) };
         generation
     };
 
-    if verify_exact(thread_id, target, generation) {
+    if io.verify(target, generation) {
         log::info!("apply: {} ok", lang_of(target).label());
         return true;
     }
 
-    let _request = lock_request();
-    if !generation_is_current(generation) {
-        log::warn!("apply: {} прерван новым запросом", lang_of(target).label());
+    if !try_fallback_guarded(&io, target, generation) {
+        log::warn!("apply: {} fallback не отправлен", lang_of(target).label());
         return false;
     }
-    log::warn!(
-        "apply: {} не подтвердился, повтор с wParam=0",
-        lang_of(target).label()
-    );
-    post_request(foreground, thread_id, target, 0);
-    drop(_request);
 
-    let ok = verify_exact(thread_id, target, generation);
+    let ok = io.verify(target, generation);
     if ok {
         log::info!("apply: {} ok (fallback)", lang_of(target).label());
     } else if generation_is_current(generation) {
@@ -140,9 +194,8 @@ pub fn apply_layout_blocking(target: Hkl, window: Option<HWND>) -> bool {
 
 /// Отменяет активные проверки и ждёт их завершения (shutdown).
 ///
-/// После таймаута всё равно делает `join`: worker ограничен несколькими
-/// короткими `Sleep` и обязан завершиться, а процесс не должен выходить с
-/// живым потоком.
+/// Ждёт `done` не дольше `timeout`. Если worker не завершился, handles
+/// отпускаются без `join` (detach): процесс завершится ОС, shutdown не виснет.
 pub fn wait_for_workers(timeout: Duration) {
     {
         let _request = lock_request();
@@ -169,7 +222,8 @@ pub fn wait_for_workers(timeout: Duration) {
         .iter()
         .any(|worker| !worker.done.load(Ordering::Acquire))
     {
-        log::warn!("layout workers: таймаут ожидания, всё равно join");
+        log::warn!("layout workers: таймаут {timeout:?}, {count} worker(s) detach без join");
+        return;
     }
 
     for worker in workers {
@@ -180,7 +234,7 @@ pub fn wait_for_workers(timeout: Duration) {
     log::info!("layout workers: остановлено {count}");
 }
 
-fn resolve_target(window: Option<HWND>) -> Option<(HWND, u32)> {
+fn resolve_target(window: Option<HWND>) -> Option<(HWND, HWND, u32)> {
     let foreground = window.filter(|hwnd| !hwnd.is_invalid()).or_else(|| {
         let hwnd = unsafe { GetForegroundWindow() };
         (!hwnd.is_invalid()).then_some(hwnd)
@@ -195,59 +249,81 @@ fn resolve_target(window: Option<HWND>) -> Option<(HWND, u32)> {
         log::warn!("apply: не удалось получить thread id foreground-окна");
         return None;
     }
-    Some((foreground, thread_id))
+
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let focus = if unsafe { GetGUIThreadInfo(thread_id, &mut info) }.is_ok() {
+        info.hwndFocus
+    } else {
+        HWND(std::ptr::null_mut())
+    };
+    Some((foreground, focus, thread_id))
 }
 
-fn spawn_verify(
-    target: Hkl,
-    foreground: HWND,
-    thread_id: u32,
-    generation: u64,
-) -> io::Result<WorkerEntry> {
-    let foreground_raw = foreground.0 as isize;
+fn spawn_verify<I>(io: I, target: Hkl, generation: u64) -> io::Result<WorkerEntry>
+where
+    I: LayoutIo + Send + 'static,
+{
     let done = Arc::new(AtomicBool::new(false));
     let done_worker = Arc::clone(&done);
     let handle = thread::Builder::new()
         .name("layout-verify".to_string())
         .spawn(move || {
             let _done = WorkerDone(done_worker);
-            run_verify(target, foreground_raw, thread_id, generation);
+            run_verify_with_io(&io, target, generation);
         })?;
 
     Ok(WorkerEntry { done, handle })
 }
 
-fn run_verify(target: Hkl, foreground_raw: isize, thread_id: u32, generation: u64) {
+fn run_verify_with_io(io: &dyn LayoutIo, target: Hkl, generation: u64) {
     if !generation_is_current(generation) {
         return;
     }
-    let foreground = HWND(foreground_raw as *mut c_void);
 
-    if verify_exact(thread_id, target, generation) {
+    if io.verify(target, generation) {
         log::info!("request: {} ok", lang_of(target).label());
         return;
     }
-    if !generation_is_current(generation) {
+
+    if !try_fallback_guarded(io, target, generation) {
         return;
     }
 
-    {
-        let _request = lock_request();
-        if !generation_is_current(generation) {
-            return;
-        }
-        log::warn!(
-            "request: {} не подтвердился, fallback wParam=0",
-            lang_of(target).label()
-        );
-        post_request(foreground, thread_id, target, 0);
-    }
-
-    if verify_exact(thread_id, target, generation) {
+    if io.verify(target, generation) {
         log::info!("request: {} ok (fallback)", lang_of(target).label());
     } else if generation_is_current(generation) {
         log::warn!("request: {} не применился", lang_of(target).label());
     }
+}
+
+/// Fallback под `REQUEST_LOCK`: проверяет поколение и актуальность focus.
+/// Именно здесь отсекается старый worker после нового запроса/restore.
+fn try_fallback_guarded(io: &dyn LayoutIo, target: Hkl, generation: u64) -> bool {
+    let _request = lock_request();
+    if !generation_is_current(generation) {
+        log::debug!(
+            "fallback: поколение устарело, {} не отправлен",
+            lang_of(target).label()
+        );
+        return false;
+    }
+    if !io.is_target_current() {
+        log::warn!(
+            "fallback: foreground/focus изменился, {} не отправлен",
+            lang_of(target).label()
+        );
+        return false;
+    }
+
+    log::warn!(
+        "fallback: {} не подтвердился, wParam=0",
+        lang_of(target).label()
+    );
+    io.post(target, 0);
+    true
 }
 
 fn handle_spawn_result(result: io::Result<WorkerEntry>) -> bool {
@@ -373,7 +449,7 @@ fn cancelable_sleep(millis: u64, generation: u64) -> bool {
     }
 }
 
-fn post_request(foreground: HWND, thread_id: u32, target: Hkl, request: u32) {
+fn post_request(foreground: HWND, focus: HWND, target: Hkl, request: u32) {
     let lparam = LPARAM(target.raw());
     let wparam = WPARAM(request as usize);
 
@@ -383,21 +459,10 @@ fn post_request(foreground: HWND, thread_id: u32, target: Hkl, request: u32) {
         log::warn!("apply: не удалось отправить сообщение foreground: {error}");
     }
 
-    let mut info = GUITHREADINFO {
-        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetGUIThreadInfo(thread_id, &mut info) }.is_ok()
-        && !info.hwndFocus.is_invalid()
-        && info.hwndFocus != foreground
-        && let Err(error) = unsafe {
-            PostMessageW(
-                Some(info.hwndFocus),
-                WM_INPUTLANGCHANGEREQUEST,
-                wparam,
-                lparam,
-            )
-        }
+    if !focus.is_invalid()
+        && focus != foreground
+        && let Err(error) =
+            unsafe { PostMessageW(Some(focus), WM_INPUTLANGCHANGEREQUEST, wparam, lparam) }
     {
         log::warn!("apply: не удалось отправить сообщение focus-окну: {error}");
     }
@@ -414,12 +479,99 @@ impl Drop for WorkerDone {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    struct FakeState {
+        posts: Mutex<Vec<(Hkl, u32)>>,
+        verify_entered: AtomicBool,
+        verify_returned: AtomicBool,
+        release: AtomicBool,
+        target_current: AtomicBool,
+    }
+
+    #[derive(Clone)]
+    struct FakeIo {
+        state: Arc<FakeState>,
+    }
+
+    impl FakeIo {
+        fn new() -> Self {
+            Self {
+                state: Arc::new(FakeState {
+                    posts: Mutex::new(Vec::new()),
+                    verify_entered: AtomicBool::new(false),
+                    verify_returned: AtomicBool::new(false),
+                    release: AtomicBool::new(false),
+                    target_current: AtomicBool::new(true),
+                }),
+            }
+        }
+
+        fn posts(&self) -> Vec<(Hkl, u32)> {
+            self.state
+                .posts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn release(&self) {
+            self.state.release.store(true, Ordering::Release);
+        }
+
+        fn entered(&self) -> bool {
+            self.state.verify_entered.load(Ordering::Acquire)
+        }
+
+        fn returned(&self) -> bool {
+            self.state.verify_returned.load(Ordering::Acquire)
+        }
+    }
+
+    impl LayoutIo for FakeIo {
+        fn post(&self, target: Hkl, request: u32) {
+            self.state
+                .posts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((target, request));
+        }
+
+        fn verify(&self, _target: Hkl, _generation: u64) -> bool {
+            self.state.verify_entered.store(true, Ordering::Release);
+            // Auto-release не даёт тесту зависнуть, если wait ошибочно join-ит.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !self.state.release.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            self.state.verify_returned.store(true, Ordering::Release);
+            false
+        }
+
+        fn is_target_current(&self) -> bool {
+            self.state.target_current.load(Ordering::Acquire)
+        }
+    }
+
     fn test_guard() -> MutexGuard<'static, ()> {
         TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn begin_generation() -> u64 {
+        let _request = lock_request();
+        next_generation()
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !condition() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
     }
 
     #[test]
@@ -432,36 +584,63 @@ mod tests {
     }
 
     #[test]
-    fn older_generation_cannot_post_fallback() {
+    fn stale_generation_worker_does_not_post_fallback() {
         let _guard = test_guard();
-        let first = {
-            let _request = lock_request();
-            next_generation()
-        };
+        wait_for_workers(Duration::from_millis(100));
 
-        let (signal, ready) = mpsc::channel();
+        let fake = FakeIo::new();
+        let first = begin_generation();
+        let worker_fake = fake.clone();
+        let target = Hkl::new(0x0409_0409);
         let worker = thread::spawn(move || {
-            ready.recv().unwrap();
-            generation_is_current(first)
+            run_verify_with_io(&worker_fake, target, first);
         });
 
-        let second = {
-            let _request = lock_request();
-            next_generation()
-        };
-        assert!(generation_is_current(second));
+        if !wait_until(|| fake.entered(), Duration::from_millis(500)) {
+            fake.release();
+            let _ = worker.join();
+            panic!("worker не дошёл до verify");
+        }
 
-        signal.send(()).unwrap();
-        assert!(!worker.join().unwrap());
+        let second = begin_generation();
+        fake.release();
+        worker.join().unwrap();
+
+        assert!(generation_is_current(second));
+        assert!(
+            fake.posts().is_empty(),
+            "старый worker отправил fallback после нового поколения"
+        );
+
+        let second_target = Hkl::new(0x0419_0419);
+        run_verify_with_io(&fake, second_target, second);
+        assert_eq!(
+            fake.posts(),
+            vec![(second_target, 0)],
+            "новое поколение должно отправить только свой fallback"
+        );
+    }
+
+    #[test]
+    fn stale_foreground_blocks_fallback() {
+        let _guard = test_guard();
+        let fake = FakeIo::new();
+        fake.release();
+        fake.state.target_current.store(false, Ordering::Release);
+
+        let generation = begin_generation();
+        run_verify_with_io(&fake, Hkl::new(0x0409_0409), generation);
+
+        assert!(
+            fake.posts().is_empty(),
+            "fallback отправлен при сменившемся foreground/focus"
+        );
     }
 
     #[test]
     fn shutdown_waits_for_worker() {
         let _guard = test_guard();
-        let generation = {
-            let _request = lock_request();
-            next_generation()
-        };
+        let generation = begin_generation();
 
         let done = Arc::new(AtomicBool::new(false));
         let done_worker = Arc::clone(&done);
@@ -479,6 +658,118 @@ mod tests {
         wait_for_workers(Duration::from_millis(500));
         wait_for_workers(Duration::from_millis(100));
 
+        assert!(done.load(Ordering::Acquire));
+        let pool = lock_workers();
+        assert!(pool.active.is_none());
+        assert!(pool.retired.is_empty());
+    }
+
+    #[test]
+    fn shutdown_during_spawn_verify_detaches_without_hanging() {
+        let _guard = test_guard();
+        wait_for_workers(Duration::from_millis(100));
+
+        let fake = FakeIo::new();
+        let generation = begin_generation();
+        let worker = spawn_verify(fake.clone(), Hkl::new(0x0409_0409), generation).unwrap();
+        assert!(handle_spawn_result(Ok(worker)));
+        assert!(wait_until(|| fake.entered(), Duration::from_millis(500)));
+
+        let started = Instant::now();
+        wait_for_workers(Duration::from_millis(50));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "timeout не выждал: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "wait_for_workers завис на worker: {elapsed:?}"
+        );
+
+        fake.release();
+        assert!(wait_until(|| fake.returned(), Duration::from_millis(500)));
+        let pool = lock_workers();
+        assert!(pool.active.is_none());
+        assert!(pool.retired.is_empty());
+    }
+
+    #[test]
+    fn wait_for_workers_timeout_detaches() {
+        let _guard = test_guard();
+        wait_for_workers(Duration::from_millis(100));
+
+        let release = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let release_worker = Arc::clone(&release);
+        let finished_worker = Arc::clone(&finished);
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !release_worker.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            finished_worker.store(true, Ordering::Release);
+        });
+
+        register_worker(WorkerEntry {
+            done: Arc::new(AtomicBool::new(false)),
+            handle,
+        });
+
+        let started = Instant::now();
+        wait_for_workers(Duration::from_millis(50));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "timeout не выждал: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "timeout не сработал: {elapsed:?}"
+        );
+
+        let pool = lock_workers();
+        assert!(pool.active.is_none());
+        assert!(pool.retired.is_empty());
+        drop(pool);
+
+        release.store(true, Ordering::Release);
+        assert!(wait_until(
+            || finished.load(Ordering::Acquire),
+            Duration::from_millis(500)
+        ));
+    }
+
+    #[test]
+    fn spawn_failure_with_active_worker_retires_it() {
+        let _guard = test_guard();
+        wait_for_workers(Duration::from_millis(100));
+
+        let generation = begin_generation();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_worker = Arc::clone(&done);
+        let handle = thread::spawn(move || {
+            while generation_is_current(generation) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            done_worker.store(true, Ordering::Release);
+        });
+
+        register_worker(WorkerEntry {
+            done: Arc::clone(&done),
+            handle,
+        });
+
+        let accepted = handle_spawn_result(Err(io::Error::other("simulated spawn failure")));
+        assert!(!accepted);
+
+        {
+            let pool = lock_workers();
+            assert!(pool.active.is_none());
+            assert_eq!(pool.retired.len(), 1, "старый worker потерян");
+        }
+
+        wait_for_workers(Duration::from_millis(500));
         assert!(done.load(Ordering::Acquire));
         let pool = lock_workers();
         assert!(pool.active.is_none());
