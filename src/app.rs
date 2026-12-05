@@ -18,6 +18,8 @@ use crate::core::corrector::{
 use crate::core::lang::{Hkl, lang_of};
 use crate::core::layouts::collect_layouts;
 use crate::core::script::{CyrillicDefault, choose_cyrillic_layout};
+use crate::logging;
+use crate::platform::autostart;
 use crate::platform::controller::{Command, Controller, ControllerError};
 use crate::platform::hook::{self, Hook, HookError};
 use crate::platform::indicator::Indicator;
@@ -25,6 +27,7 @@ use crate::platform::indicator::render::{GdiPlus, GdiPlusError};
 use crate::platform::layout_apply;
 use crate::platform::single_instance::{self, Acquire, SingleInstanceError};
 use crate::platform::sound;
+use crate::platform::tray::Tray;
 
 /// Запускает обычный режим. `0` — штатный выход, `1` — ошибка старта.
 pub fn run(config_path: PathBuf) -> i32 {
@@ -56,7 +59,19 @@ fn run_inner(config_path: &Path) -> Result<(), AppError> {
     hook::set_layouts(&layouts);
     hook::set_enabled(config.enabled);
     hook::set_corrector_enabled(config.corrector.enabled);
+    apply_corrector_config(&config);
     let hook = Hook::install(controller.hwnd(), false)?;
+    let tray = if config.tray.enabled {
+        match Tray::new(controller.hwnd()) {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                log::warn!("трей недоступен: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let original_foreground = unsafe { GetForegroundWindow() };
     let original_layout = layout_apply::foreground_layout();
@@ -87,6 +102,7 @@ fn run_inner(config_path: &Path) -> Result<(), AppError> {
         indicator,
         controller,
         hook: Some(hook),
+        tray,
         original_foreground,
         original_layout,
         corrector: WorkerControl::new(),
@@ -106,6 +122,7 @@ struct App {
     indicator: Indicator,
     controller: Controller,
     hook: Option<Hook>,
+    tray: Option<Tray>,
     original_foreground: HWND,
     original_layout: Hkl,
     corrector: WorkerControl,
@@ -142,14 +159,18 @@ impl App {
             log::warn!("switch: запрос раскладки не отправлен");
         }
         self.indicator.show(target);
-        if self.config.indicator.sound {
-            sound::play_click();
+        if self.config.indicator.sound && self.config.indicator.volume > 0 {
+            sound::play_click(self.config.indicator.volume);
         }
     }
 
     fn start_correction(&mut self, words: usize) {
         if !self.config.corrector.enabled {
             log::info!("corrector: disabled in config");
+            return;
+        }
+        if hook::foreground_excluded() {
+            log::info!("corrector: процесс в списке исключений");
             return;
         }
         if self.corrector.is_running() {
@@ -192,6 +213,10 @@ impl App {
         hook::set_layouts(&layouts);
         hook::set_enabled(config.enabled);
         hook::set_corrector_enabled(config.corrector.enabled);
+        apply_corrector_config(&config);
+        logging::set_level(config.logging.level.into());
+        logging::set_rotation(config.logging.max_bytes, config.logging.max_files);
+        self.reconcile_tray(&config);
 
         log::info!(
             "конфиг перезагружен: {}; раскладки: EN={}, RU={}, UA={}",
@@ -203,6 +228,26 @@ impl App {
         self.config = config;
     }
 
+    fn reconcile_tray(&mut self, config: &Config) {
+        if config.tray.enabled && self.tray.is_none() {
+            match Tray::new(self.controller.hwnd()) {
+                Ok(tray) => self.tray = Some(tray),
+                Err(error) => log::warn!("трей недоступен: {error}"),
+            }
+        } else if !config.tray.enabled && self.tray.is_some() {
+            self.tray = None;
+            log::info!("трей отключён в конфиге");
+        }
+    }
+
+    fn toggle_autostart(&mut self) {
+        match autostart::toggle() {
+            Ok(true) => log::info!("автозагрузка включена через трей"),
+            Ok(false) => log::info!("автозагрузка выключена через трей"),
+            Err(error) => log::warn!("автозагрузка: {error}"),
+        }
+    }
+
     fn quit(&mut self) {
         log::info!("получена команда выхода");
         unsafe { PostQuitMessage(0) };
@@ -210,6 +255,7 @@ impl App {
 
     fn shutdown(&mut self) {
         log::info!("shutdown: снятие хука и восстановление раскладки");
+        self.tray.take();
         self.hook.take();
         self.indicator.hide_now();
         if !self.corrector.shutdown(Duration::from_secs(3)) {
@@ -271,7 +317,18 @@ fn handle_command(context: *mut c_void, command: Command) {
         Command::Correct { words } => app.start_correction(words),
         Command::ReloadConfig => app.reload_config(),
         Command::Quit => app.quit(),
+        Command::ToggleAutostart => app.toggle_autostart(),
     }
+}
+
+fn apply_corrector_config(config: &Config) {
+    hook::set_corrector_hotkeys(
+        config.corrector.hotkey_short,
+        config.corrector.words_short,
+        config.corrector.hotkey_long,
+        config.corrector.words_long,
+    );
+    hook::set_excluded_processes(&config.excluded_processes);
 }
 
 fn describe_layout(layout: Option<Hkl>) -> String {

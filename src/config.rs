@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use log::LevelFilter;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -33,6 +34,7 @@ pub struct Config {
     pub excluded_processes: Vec<String>,
     pub indicator: IndicatorConfig,
     pub corrector: CorrectorConfig,
+    pub tray: TrayConfig,
     pub logging: LoggingConfig,
 }
 
@@ -43,6 +45,7 @@ impl Default for Config {
             excluded_processes: Vec::new(),
             indicator: IndicatorConfig::default(),
             corrector: CorrectorConfig::default(),
+            tray: TrayConfig::default(),
             logging: LoggingConfig::default(),
         }
     }
@@ -93,6 +96,7 @@ impl Config {
         self.indicator.opacity = self.indicator.opacity.clamp(30, 255);
         self.indicator.min_visible_ms = self.indicator.min_visible_ms.min(5000);
         self.indicator.hide_delay_ms = self.indicator.hide_delay_ms.min(5000);
+        self.indicator.volume = self.indicator.volume.min(100);
 
         let accent = self.indicator.accent.trim();
         let accent_valid = accent.len() == 7
@@ -123,21 +127,34 @@ impl Config {
         self.corrector.selection_delay_ms = self.corrector.selection_delay_ms.clamp(5, 500);
         self.corrector.key_delay_ms = self.corrector.key_delay_ms.clamp(0, 200);
         self.corrector.paste_delay_ms = self.corrector.paste_delay_ms.clamp(50, 2000);
-        self.logging.max_files = self.logging.max_files.clamp(1, 100);
+
+        // Один и тот же VK не может обслуживать две разные длины: оставляем
+        // короткий хоткей, длинный отключаем, чтобы не было двойного срабатывания.
+        if self.corrector.hotkey_short == self.corrector.hotkey_long
+            && self.corrector.hotkey_short != HotkeyKey::Disabled
+        {
+            self.corrector.hotkey_long = HotkeyKey::Disabled;
+        }
+
+        self.logging.max_bytes = self.logging.max_bytes.clamp(MIN_LOG_BYTES, MAX_LOG_BYTES);
+        self.logging.max_files = self.logging.max_files.clamp(1, 20);
 
         self.excluded_processes
             .retain(|name| !name.trim().is_empty());
         for name in &mut self.excluded_processes {
             *name = name.trim().to_ascii_lowercase();
         }
+        self.excluded_processes.sort();
+        self.excluded_processes.dedup();
     }
 
     /// Безопасная однострочная сводка для лога (без пользовательских данных).
     pub fn summary(&self) -> String {
         format!(
             "enabled={} exclusions={} indicator(monitor={:?}, theme={:?}, accent={}, opacity={}, \
-             min_visible_ms={}, hide_delay_ms={}, language_code={:?}, sound={}) corrector(enabled={}, \
-             default_cyrillic={:?}, words={}/{}) logging(level={:?}, max_files={})",
+             min_visible_ms={}, hide_delay_ms={}, language_code={:?}, sound={}, volume={}) \
+             corrector(enabled={}, default_cyrillic={:?}, hotkeys={:?}/{:?}, words={}/{}) \
+             tray={} logging(level={:?}, max_bytes={}, max_files={})",
             self.enabled,
             self.excluded_processes.len(),
             self.indicator.monitor,
@@ -152,11 +169,16 @@ impl Config {
             self.indicator.hide_delay_ms,
             self.indicator.language_code,
             self.indicator.sound,
+            self.indicator.volume,
             self.corrector.enabled,
             self.corrector.default_cyrillic,
+            self.corrector.hotkey_short,
+            self.corrector.hotkey_long,
             self.corrector.words_short,
             self.corrector.words_long,
+            self.tray.enabled,
             self.logging.level,
+            self.logging.max_bytes,
             self.logging.max_files
         )
     }
@@ -182,6 +204,9 @@ pub struct IndicatorConfig {
     pub hide_delay_ms: u32,
     pub language_code: LanguageCode,
     pub sound: bool,
+    /// Громкость клика в процентах (0–100); `PlaySoundW` не умеет громкость,
+    /// поэтому WAV масштабируется программно.
+    pub volume: u8,
 }
 
 impl Default for IndicatorConfig {
@@ -195,6 +220,7 @@ impl Default for IndicatorConfig {
             hide_delay_ms: 150,
             language_code: LanguageCode::Ua,
             sound: true,
+            volume: 100,
         }
     }
 }
@@ -213,6 +239,8 @@ pub struct CorrectorConfig {
     pub selection_delay_ms: u64,
     pub key_delay_ms: u64,
     pub paste_delay_ms: u64,
+    pub hotkey_short: HotkeyKey,
+    pub hotkey_long: HotkeyKey,
 }
 
 impl Default for CorrectorConfig {
@@ -228,15 +256,32 @@ impl Default for CorrectorConfig {
             selection_delay_ms: 40,
             key_delay_ms: 10,
             paste_delay_ms: 250,
+            hotkey_short: HotkeyKey::Pause,
+            hotkey_long: HotkeyKey::ScrollLock,
         }
     }
 }
+
+/// Настройки трея.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrayConfig {
+    pub enabled: bool,
+}
+
+/// Минимальный размер файла лога до ротации (64 КиБ).
+pub const MIN_LOG_BYTES: u64 = 64 * 1024;
+/// Максимальный размер файла лога до ротации (128 МиБ).
+pub const MAX_LOG_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Настройки логов.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoggingConfig {
     pub level: LogLevel,
+    /// Порог ротации одного файла; `max_files` — общее число файлов,
+    /// включая активный (`LangSwitcher.log`).
+    pub max_bytes: u64,
     pub max_files: usize,
 }
 
@@ -244,7 +289,8 @@ impl Default for LoggingConfig {
     fn default() -> Self {
         Self {
             level: LogLevel::Info,
-            max_files: 5,
+            max_bytes: 1024 * 1024,
+            max_files: 3,
         }
     }
 }
@@ -268,12 +314,13 @@ pub enum ThemeMode {
     Dark,
 }
 
-/// Код языка на индикаторе: `UA` по умолчанию, `UK` для ISO-совместимости.
+/// Код языка на индикаторе: `UA` по умолчанию, `UK`/`iso` для ISO-совместимости.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LanguageCode {
     #[default]
     Ua,
+    #[serde(alias = "iso")]
     Uk,
 }
 
@@ -295,6 +342,16 @@ impl From<CyrillicLayout> for CyrillicDefault {
     }
 }
 
+/// Клавиша хоткея автозамены.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyKey {
+    #[default]
+    Pause,
+    ScrollLock,
+    Disabled,
+}
+
 /// Уровень логирования.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -305,6 +362,18 @@ pub enum LogLevel {
     Info,
     Debug,
     Trace,
+}
+
+impl From<LogLevel> for LevelFilter {
+    fn from(value: LogLevel) -> Self {
+        match value {
+            LogLevel::Error => Self::Error,
+            LogLevel::Warn => Self::Warn,
+            LogLevel::Info => Self::Info,
+            LogLevel::Debug => Self::Debug,
+            LogLevel::Trace => Self::Trace,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -337,7 +406,12 @@ mod tests {
         assert_eq!(config.corrector.selection_delay_ms, 40);
         assert_eq!(config.corrector.key_delay_ms, 10);
         assert_eq!(config.corrector.paste_delay_ms, 250);
-        assert_eq!(config.logging.max_files, 5);
+        assert_eq!(config.corrector.hotkey_short, HotkeyKey::Pause);
+        assert_eq!(config.corrector.hotkey_long, HotkeyKey::ScrollLock);
+        assert_eq!(config.indicator.volume, 100);
+        assert!(!config.tray.enabled);
+        assert_eq!(config.logging.max_bytes, 1024 * 1024);
+        assert_eq!(config.logging.max_files, 3);
     }
 
     #[test]
@@ -366,6 +440,12 @@ mod tests {
     }
 
     #[test]
+    fn iso_alias_selects_ukrainian_iso_code() {
+        let config: Config = toml::from_str("[indicator]\nlanguage_code = \"iso\"").unwrap();
+        assert_eq!(config.indicator.language_code, LanguageCode::Uk);
+    }
+
+    #[test]
     fn invalid_enum_value_is_a_parse_error() {
         let result: Result<Config, _> = toml::from_str("[indicator]\nmonitor = \"desktop\"");
         assert!(result.is_err());
@@ -387,15 +467,22 @@ mod tests {
             hide_delay_ms = 200
             language_code = "uk"
             sound = false
+            volume = 55
 
             [corrector]
             enabled = false
             default_cyrillic = "uk"
             words_short = 2
             words_long = 7
+            hotkey_short = "scroll_lock"
+            hotkey_long = "disabled"
+
+            [tray]
+            enabled = true
 
             [logging]
             level = "debug"
+            max_bytes = 65536
             max_files = 3
             "##,
         )
@@ -407,9 +494,14 @@ mod tests {
         assert_eq!(config.indicator.theme, ThemeMode::Dark);
         assert_eq!(config.indicator.accent, "#112233");
         assert_eq!(config.indicator.language_code, LanguageCode::Uk);
+        assert_eq!(config.indicator.volume, 55);
         assert_eq!(config.corrector.default_cyrillic, CyrillicLayout::Uk);
         assert_eq!(config.corrector.words_short, 2);
+        assert_eq!(config.corrector.hotkey_short, HotkeyKey::ScrollLock);
+        assert_eq!(config.corrector.hotkey_long, HotkeyKey::Disabled);
+        assert!(config.tray.enabled);
         assert_eq!(config.logging.level, LogLevel::Debug);
+        assert_eq!(config.logging.max_bytes, 65536);
     }
 
     #[test]
@@ -426,6 +518,8 @@ mod tests {
         config.corrector.selection_delay_ms = 0;
         config.corrector.key_delay_ms = 999;
         config.corrector.paste_delay_ms = 0;
+        config.indicator.volume = 255;
+        config.logging.max_bytes = 0;
         config.logging.max_files = 0;
 
         config.validate();
@@ -441,7 +535,35 @@ mod tests {
         assert_eq!(config.corrector.selection_delay_ms, 5);
         assert_eq!(config.corrector.key_delay_ms, 200);
         assert_eq!(config.corrector.paste_delay_ms, 50);
+        assert_eq!(config.indicator.volume, 100);
+        assert_eq!(config.logging.max_bytes, MIN_LOG_BYTES);
         assert_eq!(config.logging.max_files, 1);
+    }
+
+    #[test]
+    fn validate_disables_duplicate_long_hotkey() {
+        let mut config = Config::default();
+        config.corrector.hotkey_short = HotkeyKey::ScrollLock;
+        config.corrector.hotkey_long = HotkeyKey::ScrollLock;
+        config.validate();
+        assert_eq!(config.corrector.hotkey_short, HotkeyKey::ScrollLock);
+        assert_eq!(config.corrector.hotkey_long, HotkeyKey::Disabled);
+
+        let mut both_disabled = Config::default();
+        both_disabled.corrector.hotkey_short = HotkeyKey::Disabled;
+        both_disabled.corrector.hotkey_long = HotkeyKey::Disabled;
+        both_disabled.validate();
+        assert_eq!(both_disabled.corrector.hotkey_short, HotkeyKey::Disabled);
+        assert_eq!(both_disabled.corrector.hotkey_long, HotkeyKey::Disabled);
+    }
+
+    #[test]
+    fn log_level_maps_to_filter() {
+        assert_eq!(LevelFilter::from(LogLevel::Error), LevelFilter::Error);
+        assert_eq!(LevelFilter::from(LogLevel::Warn), LevelFilter::Warn);
+        assert_eq!(LevelFilter::from(LogLevel::Info), LevelFilter::Info);
+        assert_eq!(LevelFilter::from(LogLevel::Debug), LevelFilter::Debug);
+        assert_eq!(LevelFilter::from(LogLevel::Trace), LevelFilter::Trace);
     }
 
     #[test]
@@ -490,7 +612,21 @@ mod tests {
 
         assert_eq!(
             config.excluded_processes,
-            vec!["taskmgr.exe".to_string(), "game.exe".to_string()]
+            vec!["game.exe".to_string(), "taskmgr.exe".to_string()]
+        );
+
+        let mut duplicates = Config {
+            excluded_processes: vec![
+                "Game.exe".to_string(),
+                "game.EXE".to_string(),
+                "*.exe".to_string(),
+            ],
+            ..Config::default()
+        };
+        duplicates.validate();
+        assert_eq!(
+            duplicates.excluded_processes,
+            vec!["*.exe".to_string(), "game.exe".to_string()]
         );
     }
 

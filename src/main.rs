@@ -17,7 +17,16 @@ use windows::Win32::UI::HiDpi::{
 use config::Config;
 
 fn main() {
-    let _ = logging::init(log::LevelFilter::Info);
+    // Уровень и ротация лога нужны до инициализации логгера, поэтому конфиг
+    // читается молча; ошибку разбора позже запишет уже живой логгер.
+    let early_logging = Config::load(&Config::default_path())
+        .map(|config| config.logging)
+        .unwrap_or_default();
+    let _ = logging::init(logging::Options {
+        level: early_logging.level.into(),
+        max_bytes: early_logging.max_bytes,
+        max_files: early_logging.max_files,
+    });
     log::info!("{} {} запускается", cli::BINARY_NAME, cli::VERSION);
 
     let action = match cli::parse_process_args() {

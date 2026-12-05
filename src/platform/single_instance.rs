@@ -92,3 +92,42 @@ fn request(message: u32, name: &str) -> bool {
     log::warn!("работающий экземпляр не найден (команда {name})");
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::controller::{CONTROLLER_CLASS, CONTROLLER_TITLE};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, MSG, PM_REMOVE, PeekMessageW};
+
+    /// Проверяет доставку `--quit`/`--reload` на живое окно-контроллер без
+    /// запуска демона, хука и без реестра. Если настоящий экземпляр уже
+    /// запущен, тест пропускается, чтобы не отправить ему quit.
+    #[test]
+    fn commands_reach_controller_window() {
+        if let Ok(existing) = unsafe { FindWindowW(CONTROLLER_CLASS, CONTROLLER_TITLE) }
+            && !existing.is_invalid()
+        {
+            return;
+        }
+        let controller = crate::platform::controller::Controller::create().unwrap();
+
+        assert!(request_quit(), "quit должен найти окно контроллера");
+        assert_eq!(
+            take_message(controller.hwnd(), WM_APP_QUIT),
+            Some(WM_APP_QUIT)
+        );
+
+        assert!(request_reload(), "reload должен найти окно контроллера");
+        assert_eq!(
+            take_message(controller.hwnd(), WM_APP_RELOAD),
+            Some(WM_APP_RELOAD)
+        );
+    }
+
+    fn take_message(hwnd: HWND, filter: u32) -> Option<u32> {
+        let mut message = MSG::default();
+        let found = unsafe { PeekMessageW(&mut message, Some(hwnd), filter, filter, PM_REMOVE) };
+        (found.0 != 0).then_some(message.message)
+    }
+}

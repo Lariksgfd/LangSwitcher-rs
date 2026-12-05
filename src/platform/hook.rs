@@ -7,28 +7,32 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 
 use thiserror::Error;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    SendInput, VIRTUAL_KEY, VK_LSHIFT, VK_LWIN, VK_PAUSE, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT,
-    VK_SPACE,
+    SendInput, VIRTUAL_KEY, VK_LSHIFT, VK_LWIN, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostMessageW,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, HC_ACTION, HHOOK,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
+use crate::config::HotkeyKey;
 use crate::core::lang::Hkl;
 use crate::core::layouts::{LayoutSet, next_layout_for};
 use crate::platform::controller::{WM_APP_CORRECT, WM_APP_HIDE, WM_APP_SWITCH};
 use crate::platform::layout_apply::foreground_layout;
+use crate::platform::process;
 
 const DUMMY_VK: u16 = 0xE8;
+const VK_PAUSE_CODE: u32 = 0x13;
+const VK_SCROLL_CODE: u32 = 0x91;
 
 static HOOK: AtomicIsize = AtomicIsize::new(0);
 static TARGET: AtomicIsize = AtomicIsize::new(0);
@@ -42,8 +46,19 @@ static HIGHLIGHT: AtomicIsize = AtomicIsize::new(0);
 static TEST_MODE: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static CORRECTOR_ENABLED: AtomicBool = AtomicBool::new(true);
-static CORRECTOR_PAUSE_HELD: AtomicBool = AtomicBool::new(false);
-static CORRECTOR_SCROLL_HELD: AtomicBool = AtomicBool::new(false);
+static CORRECTOR_SHORT_HELD: AtomicBool = AtomicBool::new(false);
+static CORRECTOR_LONG_HELD: AtomicBool = AtomicBool::new(false);
+static HOTKEY_SHORT_VK: AtomicU32 = AtomicU32::new(VK_PAUSE_CODE);
+static HOTKEY_SHORT_WORDS: AtomicUsize = AtomicUsize::new(1);
+static HOTKEY_LONG_VK: AtomicU32 = AtomicU32::new(VK_SCROLL_CODE);
+static HOTKEY_LONG_WORDS: AtomicUsize = AtomicUsize::new(10);
+
+/// Маски исключений пишутся только при старте/`--reload`, читаются в хуке
+/// через `try_read` — без блокировки, если идёт замена списка.
+static EXCLUDED_PROCESSES: RwLock<Vec<String>> = RwLock::new(Vec::new());
+static FG_HWND: AtomicIsize = AtomicIsize::new(0);
+static FG_PID: AtomicU32 = AtomicU32::new(0);
+static FG_EXCLUDED: AtomicBool = AtomicBool::new(false);
 
 /// Ошибка установки хука.
 #[derive(Debug, Error)]
@@ -124,8 +139,83 @@ pub fn set_enabled(enabled: bool) {
 pub fn set_corrector_enabled(enabled: bool) {
     CORRECTOR_ENABLED.store(enabled, Ordering::Release);
     if !enabled {
-        CORRECTOR_PAUSE_HELD.store(false, Ordering::Release);
-        CORRECTOR_SCROLL_HELD.store(false, Ordering::Release);
+        CORRECTOR_SHORT_HELD.store(false, Ordering::Release);
+        CORRECTOR_LONG_HELD.store(false, Ordering::Release);
+    }
+}
+
+/// Настраивает клавиши и длины автозамены из конфига.
+pub fn set_corrector_hotkeys(
+    short: HotkeyKey,
+    short_words: usize,
+    long: HotkeyKey,
+    long_words: usize,
+) {
+    HOTKEY_SHORT_VK.store(hotkey_vk(short), Ordering::Release);
+    HOTKEY_SHORT_WORDS.store(short_words.clamp(1, 200), Ordering::Release);
+    HOTKEY_LONG_VK.store(hotkey_vk(long), Ordering::Release);
+    HOTKEY_LONG_WORDS.store(long_words.clamp(1, 200), Ordering::Release);
+}
+
+/// Обновляет список исключений и сбрасывает кэш foreground-процесса.
+pub fn set_excluded_processes(patterns: &[String]) {
+    if let Ok(mut guard) = EXCLUDED_PROCESSES.write() {
+        *guard = patterns.to_vec();
+    }
+    FG_HWND.store(0, Ordering::Release);
+    FG_PID.store(0, Ordering::Release);
+    FG_EXCLUDED.store(false, Ordering::Release);
+}
+
+/// Исключён ли текущий foreground-процесс.
+///
+/// Кэш привязан к HWND/PID: имя процесса запрашивается только при смене
+/// foreground, а обычные нажатия читают атомарный флаг. `try_read` не
+/// блокирует хук на время `--reload`.
+pub fn foreground_excluded() -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        FG_HWND.store(0, Ordering::Release);
+        FG_PID.store(0, Ordering::Release);
+        FG_EXCLUDED.store(false, Ordering::Release);
+        return false;
+    }
+
+    let raw = hwnd.0 as isize;
+    let cached_hwnd = FG_HWND.load(Ordering::Acquire);
+    let cached_pid = FG_PID.load(Ordering::Acquire);
+    let cache = (cached_hwnd != 0).then_some(process::CacheEntry {
+        hwnd: cached_hwnd,
+        pid: cached_pid,
+        excluded: FG_EXCLUDED.load(Ordering::Acquire),
+    });
+
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    let excluded = match process::cache_decision(cache, raw, pid) {
+        process::CacheDecision::Reuse(value) => value,
+        process::CacheDecision::Resolve if pid == 0 => false,
+        process::CacheDecision::Resolve => process::exe_name_for_pid(pid)
+            .map(|name| match EXCLUDED_PROCESSES.try_read() {
+                Ok(patterns) => process::any_match(&patterns, &name),
+                Err(_) => false,
+            })
+            .unwrap_or(false),
+    };
+
+    FG_HWND.store(raw, Ordering::Release);
+    FG_PID.store(pid, Ordering::Release);
+    FG_EXCLUDED.store(excluded, Ordering::Release);
+    excluded
+}
+
+fn hotkey_vk(key: HotkeyKey) -> u32 {
+    match key {
+        HotkeyKey::Pause => VK_PAUSE_CODE,
+        HotkeyKey::ScrollLock => VK_SCROLL_CODE,
+        HotkeyKey::Disabled => 0,
     }
 }
 
@@ -139,8 +229,8 @@ fn reset_state() {
     SHIFT_DOWN.store(false, Ordering::Release);
     SPACE_HELD.store(false, Ordering::Release);
     HIGHLIGHT.store(0, Ordering::Release);
-    CORRECTOR_PAUSE_HELD.store(false, Ordering::Release);
-    CORRECTOR_SCROLL_HELD.store(false, Ordering::Release);
+    CORRECTOR_SHORT_HELD.store(false, Ordering::Release);
+    CORRECTOR_LONG_HELD.store(false, Ordering::Release);
 }
 
 unsafe extern "system" fn low_level_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -177,14 +267,28 @@ unsafe extern "system" fn low_level_proc(code: i32, wparam: WPARAM, lparam: LPAR
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
 
-        if let Some(action) = corrector_action(
-            vk,
-            down,
-            up,
-            CORRECTOR_ENABLED.load(Ordering::Relaxed),
-            &CORRECTOR_PAUSE_HELD,
-            &CORRECTOR_SCROLL_HELD,
-        ) {
+        let short = HotkeyBinding {
+            vk: HOTKEY_SHORT_VK.load(Ordering::Relaxed),
+            words: HOTKEY_SHORT_WORDS.load(Ordering::Relaxed),
+        };
+        let long = HotkeyBinding {
+            vk: HOTKEY_LONG_VK.load(Ordering::Relaxed),
+            words: HOTKEY_LONG_WORDS.load(Ordering::Relaxed),
+        };
+        let is_hotkey = (short.vk != 0 && vk == short.vk) || (long.vk != 0 && vk == long.vk);
+        if is_hotkey
+            && let Some(action) = corrector_action(
+                vk,
+                down,
+                up,
+                CORRECTOR_ENABLED.load(Ordering::Relaxed),
+                foreground_excluded(),
+                short,
+                long,
+                &CORRECTOR_SHORT_HELD,
+                &CORRECTOR_LONG_HELD,
+            )
+        {
             return match action {
                 CorrectorAction::Pass => unsafe { CallNextHookEx(None, code, wparam, lparam) },
                 CorrectorAction::Swallow => LRESULT(1),
@@ -225,6 +329,13 @@ fn handle_space_down() -> bool {
         SPACE_HELD.store(false, Ordering::Release);
         HIGHLIGHT.store(0, Ordering::Release);
         post(WM_APP_HIDE, 0);
+        return false;
+    }
+
+    if foreground_excluded() {
+        // Не глотаем хвост прошлой комбинации в исключённом процессе.
+        SPACE_HELD.store(false, Ordering::Release);
+        HIGHLIGHT.store(0, Ordering::Release);
         return false;
     }
 
@@ -283,14 +394,11 @@ fn is_shift_key(vk: u32) -> bool {
     vk == u32::from(VK_SHIFT.0) || vk == u32::from(VK_LSHIFT.0) || vk == u32::from(VK_RSHIFT.0)
 }
 
-fn corrector_words(vk: u32) -> Option<usize> {
-    if vk == u32::from(VK_PAUSE.0) {
-        Some(1)
-    } else if vk == u32::from(VK_SCROLL.0) {
-        Some(10)
-    } else {
-        None
-    }
+/// Клавиша автозамены и число слов.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HotkeyBinding {
+    vk: u32,
+    words: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,28 +408,34 @@ enum CorrectorAction {
     Post(usize),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn corrector_action(
     vk: u32,
     down: bool,
     up: bool,
     enabled: bool,
-    pause_held: &AtomicBool,
-    scroll_held: &AtomicBool,
+    excluded: bool,
+    short: HotkeyBinding,
+    long: HotkeyBinding,
+    short_held: &AtomicBool,
+    long_held: &AtomicBool,
 ) -> Option<CorrectorAction> {
-    let words = corrector_words(vk)?;
-    let held = if vk == u32::from(VK_PAUSE.0) {
-        pause_held
+    let (binding, held) = if short.vk != 0 && vk == short.vk {
+        (short, short_held)
+    } else if long.vk != 0 && vk == long.vk {
+        (long, long_held)
     } else {
-        scroll_held
+        return None;
     };
-    if !enabled {
+
+    if !enabled || excluded {
         return Some(CorrectorAction::Pass);
     }
     if down {
         if held.swap(true, Ordering::AcqRel) {
             Some(CorrectorAction::Swallow)
         } else {
-            Some(CorrectorAction::Post(words))
+            Some(CorrectorAction::Post(binding.words))
         }
     } else if up {
         held.store(false, Ordering::Release);
@@ -396,23 +510,41 @@ mod tests {
         assert!(!is_shift_key(u32::from(VK_LWIN.0)));
     }
 
+    fn bindings() -> (HotkeyBinding, HotkeyBinding) {
+        (
+            HotkeyBinding {
+                vk: VK_PAUSE_CODE,
+                words: 1,
+            },
+            HotkeyBinding {
+                vk: VK_SCROLL_CODE,
+                words: 10,
+            },
+        )
+    }
+
     #[test]
-    fn corrector_hotkeys_map_to_word_counts() {
-        assert_eq!(corrector_words(u32::from(VK_PAUSE.0)), Some(1));
-        assert_eq!(corrector_words(u32::from(VK_SCROLL.0)), Some(10));
-        assert_eq!(corrector_words(u32::from(VK_SPACE.0)), None);
+    fn hotkey_keys_map_to_virtual_codes() {
+        assert_eq!(hotkey_vk(HotkeyKey::Pause), VK_PAUSE_CODE);
+        assert_eq!(hotkey_vk(HotkeyKey::ScrollLock), VK_SCROLL_CODE);
+        assert_eq!(hotkey_vk(HotkeyKey::Disabled), 0);
     }
 
     #[test]
     fn corrector_action_debounces_and_keeps_held_per_key() {
         let pause_held = AtomicBool::new(false);
         let scroll_held = AtomicBool::new(false);
+        let (short, long) = bindings();
+
         assert_eq!(
             corrector_action(
-                u32::from(VK_PAUSE.0),
+                VK_PAUSE_CODE,
                 true,
                 false,
                 false,
+                false,
+                short,
+                long,
                 &pause_held,
                 &scroll_held
             ),
@@ -423,10 +555,13 @@ mod tests {
 
         assert_eq!(
             corrector_action(
-                u32::from(VK_PAUSE.0),
+                VK_PAUSE_CODE,
                 true,
                 false,
                 true,
+                false,
+                short,
+                long,
                 &pause_held,
                 &scroll_held
             ),
@@ -437,10 +572,13 @@ mod tests {
 
         assert_eq!(
             corrector_action(
-                u32::from(VK_SCROLL.0),
+                VK_SCROLL_CODE,
                 true,
                 false,
                 true,
+                false,
+                short,
+                long,
                 &pause_held,
                 &scroll_held
             ),
@@ -451,10 +589,13 @@ mod tests {
 
         assert_eq!(
             corrector_action(
-                u32::from(VK_PAUSE.0),
+                VK_PAUSE_CODE,
                 true,
                 false,
                 true,
+                false,
+                short,
+                long,
                 &pause_held,
                 &scroll_held
             ),
@@ -462,10 +603,13 @@ mod tests {
         );
         assert_eq!(
             corrector_action(
-                u32::from(VK_SCROLL.0),
+                VK_SCROLL_CODE,
                 true,
                 false,
                 true,
+                false,
+                short,
+                long,
                 &pause_held,
                 &scroll_held
             ),
@@ -474,10 +618,13 @@ mod tests {
 
         assert_eq!(
             corrector_action(
-                u32::from(VK_PAUSE.0),
+                VK_PAUSE_CODE,
                 false,
                 true,
                 true,
+                false,
+                short,
+                long,
                 &pause_held,
                 &scroll_held
             ),
@@ -491,16 +638,130 @@ mod tests {
 
         assert_eq!(
             corrector_action(
-                u32::from(VK_SCROLL.0),
+                VK_SCROLL_CODE,
                 false,
                 true,
                 true,
+                false,
+                short,
+                long,
                 &pause_held,
                 &scroll_held
             ),
             Some(CorrectorAction::Swallow)
         );
         assert!(!scroll_held.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn corrector_passes_through_excluded_or_disabled() {
+        let pause_held = AtomicBool::new(false);
+        let scroll_held = AtomicBool::new(false);
+        let (short, long) = bindings();
+
+        assert_eq!(
+            corrector_action(
+                VK_PAUSE_CODE,
+                true,
+                false,
+                true,
+                true,
+                short,
+                long,
+                &pause_held,
+                &scroll_held
+            ),
+            Some(CorrectorAction::Pass)
+        );
+        assert!(!pause_held.load(Ordering::Acquire));
+
+        assert_eq!(
+            corrector_action(
+                VK_PAUSE_CODE,
+                false,
+                true,
+                true,
+                true,
+                short,
+                long,
+                &pause_held,
+                &scroll_held
+            ),
+            Some(CorrectorAction::Pass)
+        );
+        assert!(!pause_held.load(Ordering::Acquire));
+
+        let disabled_long = HotkeyBinding { vk: 0, words: 10 };
+        assert_eq!(
+            corrector_action(
+                VK_SCROLL_CODE,
+                true,
+                false,
+                true,
+                false,
+                short,
+                disabled_long,
+                &pause_held,
+                &scroll_held
+            ),
+            None
+        );
+        assert_eq!(
+            corrector_action(
+                u32::from(VK_SPACE.0),
+                true,
+                false,
+                true,
+                false,
+                short,
+                long,
+                &pause_held,
+                &scroll_held
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn custom_hotkey_words_use_configured_counts() {
+        let pause_held = AtomicBool::new(false);
+        let scroll_held = AtomicBool::new(false);
+        let short = HotkeyBinding {
+            vk: VK_PAUSE_CODE,
+            words: 3,
+        };
+        let long = HotkeyBinding {
+            vk: VK_SCROLL_CODE,
+            words: 25,
+        };
+        assert_eq!(
+            corrector_action(
+                VK_PAUSE_CODE,
+                true,
+                false,
+                true,
+                false,
+                short,
+                long,
+                &pause_held,
+                &scroll_held
+            ),
+            Some(CorrectorAction::Post(3))
+        );
+        assert_eq!(
+            corrector_action(
+                VK_SCROLL_CODE,
+                true,
+                false,
+                true,
+                false,
+                short,
+                long,
+                &pause_held,
+                &scroll_held
+            ),
+            Some(CorrectorAction::Post(25))
+        );
     }
 
     #[test]

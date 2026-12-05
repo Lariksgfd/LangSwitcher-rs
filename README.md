@@ -14,7 +14,10 @@
   DPI, тема/акцент), звук, синглтон, автозагрузка, `--selftest`/`--hooktest`.
 - Этап 3: автозамена `Pause`/`ScrollLock`, worker, snapshot/restore буфера,
   `--correcttest`.
-- Этапы 4–5 (доводка и релиз) — впереди.
+- Этап 4: доводка конфига (исключения процессов, монитор, тема/акцент,
+  прозрачность, коды, звук/громкость, хоткеи), живая тема/DPI, ротация логов,
+  опциональный трей.
+- Этап 5 (релиз и приёмка) — впереди.
 
 ## Сборка
 
@@ -51,10 +54,59 @@ LangSwitcher --correcttest тест автозамены с edit-контрол�
 инвазивный: создаёт edit-окно, меняет фокус/раскладку и временно подменяет
 буфер, затем восстанавливает исходный.
 
-Логи: `%LOCALAPPDATA%\LangSwitcher\logs\LangSwitcher.log`.
+## Конфиг и логи
+
+Логи: `%LOCALAPPDATA%\LangSwitcher\logs\LangSwitcher.log`, ротация по размеру
+в `LangSwitcher.1.log`, `LangSwitcher.2.log` и т.д. (по умолчанию 1 МиБ × 3
+файла). Пишутся только служебные события, длины и коды, без текста
+пользователя; panic hook дописывает место паники.
+
 Конфиг: `%APPDATA%\LangSwitcher\config.toml` — читается при запуске и по
 `--reload`; отсутствующие поля берут значения по умолчанию, неизвестные
-игнорируются.
+игнорируются, значения вне диапазона клампятся.
+
+```toml
+enabled = true
+# basename exe без пути, без учёта регистра; поддерживаются `*` и `?`
+excluded_processes = ["taskmgr.exe", "game*.exe"]
+
+[indicator]
+monitor = "foreground"   # foreground | cursor
+theme = "auto"           # auto | light | dark
+accent = "#0078D4"       # пусто = системный акцент
+opacity = 245            # 30..255
+min_visible_ms = 80
+hide_delay_ms = 150
+language_code = "ua"     # ua | uk | iso (iso = UK)
+sound = true
+volume = 100             # 0..100, программный gain
+
+[corrector]
+enabled = true
+default_cyrillic = "ru"  # ru | uk
+words_short = 1
+words_long = 10
+hotkey_short = "pause"   # pause | scroll_lock | disabled
+hotkey_long = "scroll_lock"
+selection_retries = 3
+poll_attempts = 15
+poll_ms = 20
+selection_delay_ms = 40
+key_delay_ms = 10
+paste_delay_ms = 250
+
+[tray]
+enabled = false          # иконка в трее по умолчанию выключена
+
+[logging]
+level = "info"           # error | warn | info | debug | trace
+max_bytes = 1048576      # 64 КиБ .. 128 МиБ
+max_files = 3            # всего файлов, включая активный
+```
+
+Если `hotkey_short` и `hotkey_long` указывают на одну клавишу, длинный хоткей
+отключается при валидации. При `enabled = false` хук не перехватывает
+Win+Space и не трогает автозамену; `--quit`/`--reload` продолжают работать.
 
 ## Поведение
 
@@ -76,10 +128,22 @@ LangSwitcher --correcttest тест автозамены с edit-контрол�
   foreground-монитора (или монитора под курсором по конфигу), DWM rounded
   corners, тема `AppsUseLightTheme`, акцент из
   `HKCU\Software\Microsoft\Windows\DWM\AccentColor`, Segoe UI, DPI-масштаб.
+- Живая тема/акцент: `WM_SETTINGCHANGE` с `ImmersiveColorSet` и
+  `WM_DWMCOLORIZATIONCOLORCHANGED` перечитывают палитру и перерисовывают
+  видимый индикатор; `WM_DPICHANGED` пересчитывает метрики, шрифт, размер и
+  положение.
+- Исключения процессов: если foreground exe совпал с `excluded_processes`,
+  Win+Space не глотается (работает системный переключатель), индикатор не
+  показывается, автозамена не запускается. Имя процесса кэшируется по PID и
+  перечитывается при смене foreground; в хуке нет `Sleep` и ожиданий.
 - Код украинского — `UA` по умолчанию; `language_code = "uk"` в конфиге вернёт
   `UK`.
 - Клик `assets/click.wav` встроен в exe через `include_bytes!` и играется из
-  памяти, временные файлы не создаются.
+  памяти, временные файлы не создаются. `volume` масштабирует PCM в памяти,
+  потому что `PlaySoundW` не имеет параметра громкости.
+- Трей (`tray.enabled = true`) даёт меню «Автозапуск вкл/выкл», «Перечитать
+  конфиг», «Выход». При выключенном трее иконки нет; при выходе иконка
+  удаляется через `Shell_NotifyIcon(NIM_DELETE)`.
 - Второй экземпляр находит первый по скрытому окну-контроллеру и шлёт ему
   `--reload`; `--quit`/`--reload` работают через то же окно.
 - `Pause` — автозамена 1 слова, `ScrollLock` — 10 слов. Обе клавиши глотаются
@@ -149,7 +213,20 @@ LangSwitcher --correcttest тест автозамены с edit-контрол�
   поверх живого worker.
 - В release-профиле `panic = "abort"`: если worker `--hooktest` паникует,
   процесс завершится аварийно, watchdog не перехватит. Worker не содержит
-  паникующих путей; watchdog закрывает зависания, а не abort.
+  паникующих путей; watchdog закрывает зависания, а не abort. Panic hook
+  успевает записать место паники в лог до abort.
+- Исключение по процессу не сработает для elevated-окна: `OpenProcess` с
+  `PROCESS_QUERY_LIMITED_INFORMATION` может быть запрещён UIPI. В этом случае
+  процесс считается неисключённым. У UWP-приложений foreground-окно часто
+  принадлежит `ApplicationFrameHost.exe`, а не самому приложению — исключение
+  нужно задавать по фактическому exe foreground-окна.
+- `volume` — программное масштабирование встроенного WAV, а не системный
+  микшер: громкость других звуков не меняется.
+- Новые `logging.max_bytes`/`max_files` применяются по `--reload`; уже
+  открытый файл ротируется при следующей записи.
+- Трей по умолчанию выключен. Для корректного закрытия меню скрытое окно
+  временно становится foreground, после выбора возвращается предыдущее окно;
+  обычный запуск и показ индикатора фокус не крадут.
 
 ## Проверки
 
@@ -172,7 +249,7 @@ src/
   main.rs              — точка входа, CLI, DPI awareness
   app.rs               — сборка, message loop, команды, shutdown, restore
   cli.rs               — аргументы и вывод в консоль/редирект
-  logging.rs           — файловый логгер
+  logging.rs           — файловый логгер с ротацией и panic hook
   config.rs            — TOML-конфиг, дефолты и валидация
   selftest.rs          — безопасная проверка без хука
   hooktest.rs          — интеграционный тест хука с watchdog 90 с
@@ -191,7 +268,9 @@ src/
     input.rs           — SendInput-хелперы для выделения/копирования/вставки
     indicator/         — окно, GDI+ рендер, тема, DPI
     monitors.rs        — выбор монитора и масштаб
-    sound.rs           — встроенный click.wav
+    process.rs         — basename exe, glob-исключения, имя процесса по PID
+    sound.rs           — встроенный click.wav и программная громкость
+    tray.rs            — опциональная иконка и меню трея
     single_instance.rs — мьютекс и команды первому экземпляру
     autostart.rs       — HKCU Run
 docs/plans/            — план переписывания

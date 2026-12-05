@@ -440,6 +440,35 @@ pub enum IndicatorError {
     Windows(#[from] windows::core::Error),
 }
 
+/// `WM_SETTINGCHANGE` с `lParam = "ImmersiveColorSet"` (или без строки)
+/// означает смену системной темы/акцента. Прочие настройки не перерисовывают
+/// индикатор.
+fn is_theme_setting(name: Option<&str>) -> bool {
+    match name {
+        None => true,
+        Some(value) => value.eq_ignore_ascii_case("ImmersiveColorSet"),
+    }
+}
+
+/// Читает wide-строку из `lParam` (ограничение 256 символов, чтобы не уйти
+/// по битому указателю).
+fn setting_change_name(lparam: LPARAM) -> Option<String> {
+    if lparam.0 == 0 {
+        return None;
+    }
+    let pointer = lparam.0 as *const u16;
+    let mut len = 0usize;
+    while len < 256 {
+        let unit = unsafe { *pointer.add(len) };
+        if unit == 0 {
+            break;
+        }
+        len += 1;
+    }
+    let units = unsafe { std::slice::from_raw_parts(pointer, len) };
+    Some(String::from_utf16_lossy(units))
+}
+
 unsafe extern "system" fn indicator_proc(
     hwnd: HWND,
     message: u32,
@@ -472,10 +501,18 @@ unsafe extern "system" fn indicator_proc(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_DPICHANGED => {
+            // Метрики/шрифт пересчитываются из DPI монитора, окно заново
+            // центрируется; скрытый индикатор ресурсы не трогает зря.
             state.refresh(hwnd);
             LRESULT(0)
         }
-        WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+        WM_SETTINGCHANGE => {
+            if is_theme_setting(setting_change_name(lparam).as_deref()) {
+                state.refresh_theme(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DWMCOLORIZATIONCOLORCHANGED => {
             state.refresh_theme(hwnd);
             LRESULT(0)
         }
@@ -508,6 +545,26 @@ mod tests {
         assert_eq!(at_150.row_height, 42);
         assert_eq!(at_150.radius, 6);
         assert_eq!(at_150.font_height, -23);
+    }
+
+    #[test]
+    fn theme_setting_only_reacts_to_immersive_color_set() {
+        assert!(is_theme_setting(None));
+        assert!(is_theme_setting(Some("ImmersiveColorSet")));
+        assert!(is_theme_setting(Some("immersivecolorset")));
+        assert!(!is_theme_setting(Some("Environment")));
+        assert!(!is_theme_setting(Some("")));
+    }
+
+    #[test]
+    fn metrics_scale_at_two_hundred_percent() {
+        let metrics = Metrics::for_layouts(2, 2.0);
+        assert_eq!(metrics.width, 280);
+        assert_eq!(metrics.height, 32 + 56 * 2);
+        assert_eq!(metrics.padding, 16);
+        assert_eq!(metrics.row_height, 56);
+        assert_eq!(metrics.radius, 8);
+        assert_eq!(metrics.font_height, -30);
     }
 
     #[test]

@@ -5,8 +5,8 @@ use std::path::Path;
 use thiserror::Error;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
-    RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteValueW,
+    RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -67,6 +67,33 @@ pub fn uninstall() -> Result<(), AutostartError> {
 
     log::info!("автозагрузка удалена");
     Ok(())
+}
+
+/// Проверяет наличие значения автозагрузки (для меню трея).
+pub fn is_installed() -> bool {
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            VALUE_NAME,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            None,
+        )
+    };
+    status == ERROR_SUCCESS
+}
+
+/// Переключает автозагрузку; возвращает новое состояние (`true` — включена).
+pub fn toggle() -> Result<bool, AutostartError> {
+    if is_installed() {
+        uninstall()?;
+        Ok(false)
+    } else {
+        install()?;
+        Ok(true)
+    }
 }
 
 fn open_run_key() -> Result<HKEY, AutostartError> {

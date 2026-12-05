@@ -87,24 +87,28 @@ fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
     (unsafe { GetMonitorInfoW(monitor, &mut info) }.0 != 0).then_some(info)
 }
 
+/// Масштаб для DPI (96 = 1.0); нулевой DPI трактуется как 96.
+pub fn scale_from_dpi(dpi: u32) -> f64 {
+    if dpi == 0 {
+        1.0
+    } else {
+        f64::from(dpi) / BASE_DPI
+    }
+}
+
 fn scale_for_monitor(monitor: HMONITOR) -> f64 {
     let mut dpi_x = 0u32;
     let mut dpi_y = 0u32;
     if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
         && dpi_x > 0
     {
-        return f64::from(dpi_x) / BASE_DPI;
+        return scale_from_dpi(dpi_x);
     }
     system_scale()
 }
 
 fn system_scale() -> f64 {
-    let dpi = unsafe { GetDpiForSystem() };
-    if dpi > 0 {
-        f64::from(dpi) / BASE_DPI
-    } else {
-        1.0
-    }
+    scale_from_dpi(unsafe { GetDpiForSystem() })
 }
 
 #[cfg(test)]
@@ -119,6 +123,15 @@ mod tests {
             height,
             scale: 1.0,
         }
+    }
+
+    #[test]
+    fn dpi_scale_maps_common_values() {
+        assert_eq!(scale_from_dpi(96), 1.0);
+        assert_eq!(scale_from_dpi(120), 1.25);
+        assert_eq!(scale_from_dpi(144), 1.5);
+        assert_eq!(scale_from_dpi(192), 2.0);
+        assert_eq!(scale_from_dpi(0), 1.0);
     }
 
     #[test]
