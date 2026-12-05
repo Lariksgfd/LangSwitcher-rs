@@ -189,10 +189,13 @@ Win+Space и не трогает автозамену; `--quit`/`--reload` пр�
   целевая игра/окно не в фокусе. Перед SendInput тест через
   `AttachThreadInput` забирает foreground и ждёт `GetForegroundWindow() ==
   test_window` до 3 с (шаг 30 мс); `AttachThreadInput` снимается guard'ом.
-  Для обхода foreground-lock перед `SetForegroundWindow` инжектится Alt down,
-  Alt up отпускается RAII-guard'ом даже при неудаче. Если активация не
-  удалась — FAIL без SendInput. Полный hooktest не запускать, когда в
-  foreground игра в exclusive-fullscreen.
+  Для обхода foreground-lock инжектится Alt down, выдерживается пауза 30 мс,
+  вызывается `SetForegroundWindow`, Alt up уходит до `SetActiveWindow`/
+  `SetFocus` и отпускается RAII-guard'ом даже при неудаче. Между попытками
+  обрабатывается очередь сообщений окна; на таймауте в лог пишутся
+  foreground/target/focused/thread и результаты последней попытки. Если
+  активация не удалась — FAIL без SendInput. Полный hooktest не запускать,
+  когда в foreground игра в exclusive-fullscreen.
 - `--hooktest --passive` — тихий режим: не создаёт и не показывает тестовое
   окно, не вызывает `SetForegroundWindow`/`ShowWindow(SW_SHOW)`, не показывает
   индикатор, не играет звук и не применяет раскладку. Реально шлёт

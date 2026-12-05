@@ -21,12 +21,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetActiveWindow, SetFocus, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowThreadProcessId, SW_SHOW, SetForegroundWindow, ShowWindow,
+    BringWindowToTop, DispatchMessageW, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo,
+    GetWindowThreadProcessId, MSG, PM_REMOVE, PeekMessageW, SW_SHOW, SetForegroundWindow,
+    ShowWindow, TranslateMessage, WM_QUIT,
 };
 
 const FOCUS_STEP: Duration = Duration::from_millis(30);
 const FOCUS_TIMEOUT: Duration = Duration::from_secs(3);
+const ALT_DOWN_SETTLE: Duration = Duration::from_millis(30);
+const ALT_UP_SETTLE: Duration = Duration::from_millis(25);
 
 /// Уникальные чужие thread id, к которым нужно присоединиться.
 pub fn attachment_targets(own: u32, threads: &[u32]) -> Vec<u32> {
@@ -171,15 +174,92 @@ fn is_active(target: HWND, focus: Option<HWND>) -> bool {
     }
 }
 
-fn activate_once(target: HWND, focus: Option<HWND>) -> bool {
-    if target.is_invalid() {
-        return false;
+#[derive(Debug, Clone, Copy)]
+struct AttemptReport {
+    active: bool,
+    foreground: isize,
+    target: isize,
+    focused: Option<isize>,
+    thread: u32,
+    set_foreground: Option<bool>,
+    set_active: bool,
+    set_focus: bool,
+}
+
+fn attempt_report(target: HWND, active: bool) -> AttemptReport {
+    let mut thread = 0u32;
+    if !target.is_invalid() {
+        unsafe {
+            GetWindowThreadProcessId(target, Some(&mut thread));
+        }
     }
-    if is_active(target, focus) {
-        return true;
+    AttemptReport {
+        active,
+        foreground: unsafe { GetForegroundWindow() }.0 as isize,
+        target: target.0 as isize,
+        focused: focused_window(target).map(|window| window.0 as isize),
+        thread,
+        set_foreground: None,
+        set_active: false,
+        set_focus: false,
+    }
+}
+
+/// Alt-разблокировка нужна только если окно ещё не foreground. Если target
+/// уже foreground, но фокус не тот, достаточно SetActiveWindow/SetFocus.
+fn needs_foreground_unlock(already_active: bool, foreground_is_target: bool) -> bool {
+    !already_active && !foreground_is_target
+}
+
+/// Порядок после Alt down: foreground → Alt up → active → focus. Выделен
+/// для проверки, что keyup не уходит после SetFocus.
+fn focus_after_unlock<Fg, Rel, Act, Focus>(
+    mut set_foreground: Fg,
+    mut release_alt: Rel,
+    mut set_active: Act,
+    mut set_focus: Focus,
+) -> (bool, bool, bool)
+where
+    Fg: FnMut() -> bool,
+    Rel: FnMut(),
+    Act: FnMut() -> bool,
+    Focus: FnMut() -> bool,
+{
+    let foreground = set_foreground();
+    release_alt();
+    let active = set_active();
+    let focus = set_focus();
+    (foreground, active, focus)
+}
+
+fn pump_messages() {
+    let mut message = MSG::default();
+    // WM_QUIT не глотаем: оставляем его в очереди, обрабатывая остальное.
+    while unsafe { PeekMessageW(&mut message, None, 0, WM_QUIT - 1, PM_REMOVE) }.0 != 0 {
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    while unsafe { PeekMessageW(&mut message, None, WM_QUIT + 1, u32::MAX, PM_REMOVE) }.0 != 0 {
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+fn activate_once(target: HWND, focus: Option<HWND>) -> AttemptReport {
+    if target.is_invalid() {
+        return attempt_report(target, false);
+    }
+    let active = is_active(target, focus);
+    if active {
+        return attempt_report(target, true);
     }
 
     let foreground = unsafe { GetForegroundWindow() };
+    let foreground_is_target = foreground == target;
     let mut foreground_thread = 0u32;
     if !foreground.is_invalid() {
         unsafe {
@@ -193,29 +273,90 @@ fn activate_once(target: HWND, focus: Option<HWND>) -> bool {
 
     let current = unsafe { GetCurrentThreadId() };
     let threads = attachment_targets(current, &[foreground_thread, target_thread]);
-    let _guard = attach_threads(threads);
+    let guard = attach_threads(threads);
 
-    // Alt down снимает foreground-lock; keyup обязателен даже при ошибке.
-    let mut unlock = AltUnlock::inject(send_alt);
     unsafe {
         let _ = ShowWindow(target, SW_SHOW);
         let _ = BringWindowToTop(target);
-        let _ = SetForegroundWindow(target);
-        let _ = SetActiveWindow(target);
-        let _ = SetFocus(Some(focus.unwrap_or(target)));
     }
-    unlock.release();
-    is_active(target, focus)
+
+    let mut report = attempt_report(target, false);
+    if needs_foreground_unlock(active, foreground_is_target) {
+        // Alt down снимает foreground-lock; keyup обязан уйти раньше
+        // SetActiveWindow/SetFocus и при ошибке.
+        let mut unlock = AltUnlock::inject(send_alt);
+        thread::sleep(ALT_DOWN_SETTLE);
+        let (set_foreground, set_active, set_focus) = focus_after_unlock(
+            || {
+                let ok = unsafe { SetForegroundWindow(target) }.0 != 0;
+                thread::sleep(ALT_UP_SETTLE);
+                ok
+            },
+            || unlock.release(),
+            || unsafe { SetActiveWindow(target) }.is_ok(),
+            || unsafe { SetFocus(Some(focus.unwrap_or(target))) }.is_ok(),
+        );
+        report.set_foreground = Some(set_foreground);
+        report.set_active = set_active;
+        report.set_focus = set_focus;
+    } else {
+        report.set_active = unsafe { SetActiveWindow(target) }.is_ok();
+        report.set_focus = unsafe { SetFocus(Some(focus.unwrap_or(target))) }.is_ok();
+    }
+
+    drop(guard);
+    pump_messages();
+
+    let mut result = attempt_report(target, is_active(target, focus));
+    result.set_foreground = report.set_foreground;
+    result.set_active = report.set_active;
+    result.set_focus = report.set_focus;
+    result
 }
 
 /// Показывает/активирует окно и ждёт foreground (+ фокус, если задан).
+/// Между попытками обрабатывает очередь сообщений потока-владельца окна.
 pub fn activate_window(target: HWND, focus: Option<HWND>, timeout: Duration) -> bool {
-    poll_until(
+    if target.is_invalid() {
+        log::warn!("test_focus: невалидный target для активации");
+        return false;
+    }
+
+    let mut attempts = 0u32;
+    let mut last = attempt_report(target, false);
+    let success = poll_until(
         timeout,
         FOCUS_STEP,
-        || activate_once(target, focus),
-        thread::sleep,
-    )
+        || {
+            attempts += 1;
+            last = activate_once(target, focus);
+            last.active
+        },
+        |step| {
+            pump_messages();
+            thread::sleep(step);
+        },
+    );
+    if success {
+        return true;
+    }
+
+    let focused = last
+        .focused
+        .map(|window| format!("0x{window:X}"))
+        .unwrap_or_else(|| "None".to_string());
+    log::warn!(
+        "test_focus: не удалось активировать окно: attempts={attempts} foreground=0x{:X} \
+         target=0x{:X} focused={focused} thread={} set_foreground={:?} set_active={} \
+         set_focus={}",
+        last.foreground,
+        last.target,
+        last.thread,
+        last.set_foreground,
+        last.set_active,
+        last.set_focus
+    );
+    false
 }
 
 /// Активный тестовый сценарий: окно и нужный child должны получить фокус.
@@ -262,6 +403,41 @@ mod tests {
         );
         assert!(ok);
         assert_eq!(sleeps.get(), 2);
+    }
+
+    #[test]
+    fn unlock_is_not_needed_when_already_active_or_target_is_foreground() {
+        assert!(!needs_foreground_unlock(true, false));
+        assert!(!needs_foreground_unlock(false, true));
+        assert!(needs_foreground_unlock(false, false));
+    }
+
+    #[test]
+    fn alt_release_happens_before_active_and_focus() {
+        let order = RefCell::new(Vec::new());
+        let (foreground, active, focus) = focus_after_unlock(
+            || {
+                order.borrow_mut().push("foreground");
+                true
+            },
+            || order.borrow_mut().push("release"),
+            || {
+                order.borrow_mut().push("active");
+                true
+            },
+            || {
+                order.borrow_mut().push("focus");
+                true
+            },
+        );
+
+        assert!(foreground);
+        assert!(active);
+        assert!(focus);
+        assert_eq!(
+            *order.borrow(),
+            vec!["foreground", "release", "active", "focus"]
+        );
     }
 
     #[test]
