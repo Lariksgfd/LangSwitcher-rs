@@ -25,7 +25,7 @@ use crate::core::lang::{Hkl, Lang, lang_of};
 use crate::core::layouts::{LayoutSet, collect_layouts};
 use crate::platform::controller::{Command, Controller};
 use crate::platform::hook::{self, Hook};
-use crate::platform::layout_apply::{apply_layout, layout_of_window};
+use crate::platform::layout_apply::{apply_layout_blocking, layout_of_window, request_layout};
 use crate::selftest::{create_test_window, destroy_test_window};
 
 const WATCHDOG_SECS: u64 = 90;
@@ -76,6 +76,7 @@ pub fn run() -> i32 {
     controller.set_handler(Some(hooktest_command), Arc::as_ptr(&context) as *mut c_void);
 
     hook::set_layouts(&layouts);
+    hook::set_enabled(true);
     let hook = match Hook::install(controller.hwnd(), true) {
         Ok(hook) => hook,
         Err(error) => {
@@ -125,11 +126,14 @@ pub fn run() -> i32 {
         thread::sleep(Duration::from_millis(10));
     }
 
-    let _ = worker.join();
+    if worker.join().is_err() {
+        log::error!("hooktest worker panic");
+        context.fails.fetch_add(1, Ordering::AcqRel);
+    }
     drop(hook);
 
     if !original.is_none() {
-        let _ = apply_layout(original, Some(test_window));
+        let _ = apply_layout_blocking(original, Some(test_window));
         log::info!("hooktest restore original: {}", lang_of(original).label());
     }
 
@@ -146,14 +150,19 @@ pub fn run() -> i32 {
 }
 
 fn run_worker(context: Arc<HookTestContext>, layouts: LayoutSet, original: Hkl) {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_steps(&context, &layouts, original);
-    }));
-    if result.is_err() {
-        log::error!("hooktest worker panic");
-        context.fails.fetch_add(1, Ordering::AcqRel);
+    // В release профиле panic=abort: catch_unwind не перехватит панику.
+    // Worker не содержит паникующих путей; DoneGuard закрывает watchdog при
+    // обычном выходе (и при unwind в dev-профиле).
+    let _done = DoneGuard(&context);
+    run_steps(&context, &layouts, original);
+}
+
+struct DoneGuard<'a>(&'a HookTestContext);
+
+impl Drop for DoneGuard<'_> {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::Release);
     }
-    context.done.store(true, Ordering::Release);
 }
 
 fn run_steps(context: &HookTestContext, layouts: &LayoutSet, original: Hkl) {
@@ -175,7 +184,7 @@ fn run_steps(context: &HookTestContext, layouts: &LayoutSet, original: Hkl) {
     };
 
     step(context, 2);
-    let _ = apply_layout(ru, Some(window));
+    let _ = apply_layout_blocking(ru, Some(window));
     thread::sleep(Duration::from_millis(250));
     if lang_of(layout_of_window(window)) != Lang::Ru {
         fail(context, "подготовка RU не удалась");
@@ -242,7 +251,7 @@ fn run_steps(context: &HookTestContext, layouts: &LayoutSet, original: Hkl) {
     if original.is_none() {
         return;
     }
-    let _ = apply_layout(original, Some(window));
+    let _ = apply_layout_blocking(original, Some(window));
     thread::sleep(Duration::from_millis(200));
     let restored = lang_of(layout_of_window(window)) == lang_of(original);
     log::info!(
@@ -274,7 +283,7 @@ fn run_combo(
         }
 
         context.apply_enabled.store(apply, Ordering::Release);
-        let _ = apply_layout(start, Some(window));
+        let _ = apply_layout_blocking(start, Some(window));
         thread::sleep(Duration::from_millis(150));
         if lang_of(layout_of_window(window)) != lang_of(start) {
             log::warn!("{label}: подготовка не удалась, попытка {attempt}");
@@ -371,7 +380,7 @@ fn hooktest_command(context: *mut c_void, command: Command) {
         && context.apply_enabled.load(Ordering::Acquire)
     {
         let window = HWND(context.test_hwnd.load(Ordering::Acquire) as *mut c_void);
-        let _ = apply_layout(target, Some(window));
+        let _ = request_layout(target, Some(window));
     }
 }
 

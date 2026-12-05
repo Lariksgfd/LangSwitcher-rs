@@ -131,18 +131,12 @@ impl App {
         }
 
         log::info!("switch: {}", lang_of(target).label());
-        if !layout_apply::apply_layout(target, None) {
-            log::warn!("switch: раскладка не подтвердилась");
+        if !layout_apply::request_layout(target, None) {
+            log::warn!("switch: запрос раскладки не отправлен");
         }
         self.indicator.show(target);
         if self.config.indicator.sound {
             sound::play_click();
-        }
-    }
-
-    fn show_target(&mut self, target: Hkl) {
-        if !target.is_none() {
-            self.indicator.show(target);
         }
     }
 
@@ -194,7 +188,7 @@ impl App {
             return;
         }
 
-        if layout_apply::apply_layout(self.original_layout, Some(foreground)) {
+        if layout_apply::apply_layout_blocking(self.original_layout, Some(foreground)) {
             log::info!("restore: {} ok", lang_of(self.original_layout).label());
         } else {
             log::warn!("restore: не удалось вернуть раскладку");
@@ -209,7 +203,6 @@ fn handle_command(context: *mut c_void, command: Command) {
     let app = unsafe { &mut *context.cast::<App>() };
     match command {
         Command::Switch(target) => app.switch_to(target),
-        Command::Show(target) => app.show_target(target),
         Command::Hide => app.indicator.hide(),
         Command::ReloadConfig => app.reload_config(),
         Command::Quit => app.quit(),

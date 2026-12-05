@@ -57,15 +57,14 @@ impl Hook {
     /// Ставит глобальный хук и направляет команды в `target_hwnd`.
     ///
     /// `test_mode` обрабатывает и injected-события — это нужно `--hooktest`.
+    /// Флаг `ENABLED` не меняется: владелец обязан вызвать [`set_enabled`]
+    /// до установки, иначе `enabled=false` из конфига потеряется.
     pub fn install(target_hwnd: HWND, test_mode: bool) -> Result<Self, HookError> {
         if HOOK.load(Ordering::Acquire) != 0 {
             return Err(HookError::AlreadyInstalled);
         }
 
-        reset_state();
-        TARGET.store(target_hwnd.0 as isize, Ordering::Release);
-        TEST_MODE.store(test_mode, Ordering::Release);
-        ENABLED.store(true, Ordering::Release);
+        prepare_install(target_hwnd, test_mode);
 
         let module = unsafe { GetModuleHandleW(None) }
             .ok()
@@ -82,6 +81,13 @@ impl Hook {
         log::info!("хук WH_KEYBOARD_LL установлен");
         Ok(Self)
     }
+}
+
+/// Сбрасывает состояние и запоминает target/test-mode, не трогая `ENABLED`.
+fn prepare_install(target_hwnd: HWND, test_mode: bool) {
+    reset_state();
+    TARGET.store(target_hwnd.0 as isize, Ordering::Release);
+    TEST_MODE.store(test_mode, Ordering::Release);
 }
 
 impl Drop for Hook {
@@ -315,5 +321,16 @@ mod tests {
         assert_eq!(load_layout(&value), None);
         value.store(Hkl::new(0x0419_0419).raw(), Ordering::Release);
         assert_eq!(load_layout(&value), Some(Hkl::new(0x0419_0419)));
+    }
+
+    #[test]
+    fn install_preparation_keeps_enabled_flag() {
+        set_enabled(false);
+        prepare_install(HWND(std::ptr::null_mut()), false);
+        let preserved = !ENABLED.load(Ordering::Acquire);
+        TARGET.store(0, Ordering::Release);
+        TEST_MODE.store(false, Ordering::Release);
+        set_enabled(true);
+        assert!(preserved, "install preparation must not force ENABLED=true");
     }
 }

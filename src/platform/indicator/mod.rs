@@ -41,11 +41,26 @@ use self::theme::Theme;
 const INDICATOR_CLASS: PCWSTR = w!("LangSwitcherIndicator");
 const INDICATOR_TITLE: PCWSTR = w!("LangSwitcher");
 const TIMER_HIDE: usize = 1;
+const TIMER_FALLBACK_HIDE: usize = 2;
+const FALLBACK_HIDE_MS: u32 = 2000;
 const BASE_WIDTH: f64 = 140.0;
 const BASE_ROW: f64 = 28.0;
 const BASE_PADDING: f64 = 8.0;
 const BASE_RADIUS: f64 = 4.0;
 const BASE_FONT: f64 = 15.0;
+
+/// Обычное скрытие: не раньше `min_visible_ms`, даже если `hide_delay_ms` меньше.
+fn normal_hide_delay(config: &IndicatorConfig) -> u32 {
+    config
+        .hide_delay_ms
+        .clamp(50, 5000)
+        .max(config.min_visible_ms)
+}
+
+/// Страховочное скрытие: 2000 мс, но не раньше `min_visible_ms`.
+fn fallback_hide_delay(config: &IndicatorConfig) -> u32 {
+    FALLBACK_HIDE_MS.max(config.min_visible_ms)
+}
 
 /// Метрики окна в физических пикселях с учётом DPI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,11 +146,23 @@ impl IndicatorState {
 
         self.visible = true;
         self.shown_at = Instant::now();
-        let _ = unsafe { KillTimer(Some(hwnd), TIMER_HIDE) };
-        if !hook::win_down() {
-            let delay = self.config.hide_delay_ms.clamp(50, 5000);
-            unsafe {
-                let _ = SetTimer(Some(hwnd), TIMER_HIDE, delay, None);
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_HIDE);
+            let _ = KillTimer(Some(hwnd), TIMER_FALLBACK_HIDE);
+            // Страховка срабатывает даже если Win-up потерян или хук отключён.
+            let _ = SetTimer(
+                Some(hwnd),
+                TIMER_FALLBACK_HIDE,
+                fallback_hide_delay(&self.config),
+                None,
+            );
+            if !hook::win_down() {
+                let _ = SetTimer(
+                    Some(hwnd),
+                    TIMER_HIDE,
+                    normal_hide_delay(&self.config),
+                    None,
+                );
             }
         }
     }
@@ -158,8 +185,9 @@ impl IndicatorState {
     }
 
     fn hide_now(&mut self, hwnd: HWND) {
-        let _ = unsafe { KillTimer(Some(hwnd), TIMER_HIDE) };
         unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_HIDE);
+            let _ = KillTimer(Some(hwnd), TIMER_FALLBACK_HIDE);
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         self.visible = false;
@@ -436,8 +464,8 @@ unsafe extern "system" fn indicator_proc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
-            if wparam.0 == TIMER_HIDE {
-                state.hide_now(hwnd);
+            if wparam.0 == TIMER_HIDE || wparam.0 == TIMER_FALLBACK_HIDE {
+                state.hide(hwnd);
             }
             LRESULT(0)
         }
@@ -492,5 +520,37 @@ mod tests {
     fn scale_is_clamped_to_sane_range() {
         assert_eq!(Metrics::for_layouts(1, 0.0), Metrics::for_layouts(1, 0.5));
         assert_eq!(Metrics::for_layouts(1, 10.0), Metrics::for_layouts(1, 4.0));
+    }
+
+    #[test]
+    fn normal_hide_never_beats_min_visible() {
+        let fast = IndicatorConfig {
+            hide_delay_ms: 50,
+            min_visible_ms: 80,
+            ..IndicatorConfig::default()
+        };
+        assert_eq!(normal_hide_delay(&fast), 80);
+
+        let normal = IndicatorConfig {
+            hide_delay_ms: 150,
+            min_visible_ms: 80,
+            ..IndicatorConfig::default()
+        };
+        assert_eq!(normal_hide_delay(&normal), 150);
+    }
+
+    #[test]
+    fn fallback_hide_is_2000ms_or_min_visible() {
+        let default_min = IndicatorConfig {
+            min_visible_ms: 80,
+            ..IndicatorConfig::default()
+        };
+        assert_eq!(fallback_hide_delay(&default_min), FALLBACK_HIDE_MS);
+
+        let long_min = IndicatorConfig {
+            min_visible_ms: 3000,
+            ..IndicatorConfig::default()
+        };
+        assert_eq!(fallback_hide_delay(&long_min), 3000);
     }
 }

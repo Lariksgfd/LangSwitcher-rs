@@ -1,7 +1,7 @@
 //! Тема, акцент и подписи языков для индикатора.
 
 use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS};
-use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME};
+use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME2};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::{PCWSTR, w};
 
@@ -117,7 +117,7 @@ fn locale_code(hkl: Hkl) -> Option<String> {
     let len = unsafe {
         GetLocaleInfoW(
             u32::from(hkl.lang_id()),
-            LOCALE_SISO639LANGNAME,
+            LOCALE_SISO639LANGNAME2,
             Some(&mut buffer),
         )
     };
@@ -195,5 +195,11 @@ mod tests {
         assert_eq!(language_code(ru, LanguageCode::Ua), "RU");
         assert_eq!(language_code(uk, LanguageCode::Ua), "UA");
         assert_eq!(language_code(uk, LanguageCode::Uk), "UK");
+    }
+
+    #[test]
+    fn other_locale_uses_three_letter_iso_code() {
+        let de = Hkl::new(0x0407_0407);
+        assert_eq!(language_code(de, LanguageCode::Ua), "DEU");
     }
 }
