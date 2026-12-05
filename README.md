@@ -144,6 +144,9 @@ LangSwitcher --correcttest тест автозамены с edit-контрол�
   текст в этом случае не меняется.
 - `--correcttest` и `--hooktest` инвазивные: не запускать во время игры/работы,
   если это не оговорено отдельно.
+- `--correcttest` — one-shot CLI: если worker завис за hard-timeout, JoinHandle
+  detach-ится (не join), процесс завершается; исходный буфер не восстанавливается
+  поверх живого worker.
 - В release-профиле `panic = "abort"`: если worker `--hooktest` паникует,
   процесс завершится аварийно, watchdog не перехватит. Worker не содержит
   паникующих путей; watchdog закрывает зависания, а не abort.

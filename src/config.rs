@@ -112,6 +112,14 @@ impl Config {
         self.corrector.selection_retries = self.corrector.selection_retries.min(10);
         self.corrector.poll_attempts = self.corrector.poll_attempts.clamp(1, 100);
         self.corrector.poll_ms = self.corrector.poll_ms.clamp(5, 200);
+        const MAX_POLL_TOTAL_MS: u64 = 3000;
+        if self.corrector.poll_ms > 0 {
+            let max_attempts = MAX_POLL_TOTAL_MS
+                .checked_div(self.corrector.poll_ms)
+                .unwrap_or(1)
+                .max(1) as u32;
+            self.corrector.poll_attempts = self.corrector.poll_attempts.min(max_attempts);
+        }
         self.corrector.selection_delay_ms = self.corrector.selection_delay_ms.clamp(5, 500);
         self.corrector.key_delay_ms = self.corrector.key_delay_ms.clamp(0, 200);
         self.corrector.paste_delay_ms = self.corrector.paste_delay_ms.clamp(50, 2000);
@@ -434,6 +442,16 @@ mod tests {
         assert_eq!(config.corrector.key_delay_ms, 200);
         assert_eq!(config.corrector.paste_delay_ms, 50);
         assert_eq!(config.logging.max_files, 1);
+    }
+
+    #[test]
+    fn validate_caps_poll_total() {
+        let mut config = Config::default();
+        config.corrector.poll_attempts = 100;
+        config.corrector.poll_ms = 200;
+        config.validate();
+        assert_eq!(config.corrector.poll_attempts, 15);
+        assert!(u64::from(config.corrector.poll_attempts) * config.corrector.poll_ms <= 3000);
     }
 
     #[test]

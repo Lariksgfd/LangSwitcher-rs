@@ -91,7 +91,7 @@ fn build_release_modifiers() -> [INPUT; 8] {
         key(VK_LCONTROL, true, false),
         key(VK_RCONTROL, true, true),
         key(VK_LSHIFT, true, false),
-        key(VK_RSHIFT, true, true),
+        key(VK_RSHIFT, true, false),
     ]
 }
 
@@ -170,7 +170,7 @@ mod tests {
             (VK_LCONTROL, false),
             (VK_RCONTROL, true),
             (VK_LSHIFT, false),
-            (VK_RSHIFT, true),
+            (VK_RSHIFT, false),
         ];
         let actual: Vec<_> = build_release_modifiers()
             .iter()

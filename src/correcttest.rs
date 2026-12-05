@@ -318,8 +318,8 @@ fn wait_worker(
                 pump_messages();
                 if Instant::now() >= hard_deadline {
                     log::error!("correcttest: worker hung; не восстанавливаю буфер вслепую");
-                    // Не detach: не дропаем JoinHandle, процесс завершится ОС.
-                    std::mem::forget(handle);
+                    // One-shot CLI: JoinHandle detach-ится (без join), процесс
+                    // завершится ОС. Буфер поверх живого worker не restore.
                     return WaitOutcome::Hung;
                 }
                 thread::sleep(Duration::from_millis(10));

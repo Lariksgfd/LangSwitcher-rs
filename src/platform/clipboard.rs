@@ -36,6 +36,13 @@ const FMT_PALETTE: u32 = CF_PALETTE.0 as u32;
 pub const FORMAT_DIB: u32 = FMT_DIB;
 pub const FORMAT_UNICODETEXT: u32 = FMT_UNICODETEXT;
 
+/// Результат записи текста: важно, изменили ли sequence мы сами.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetTextOutcome {
+    Success,
+    Failed { sequence_changed_by_us: bool },
+}
+
 /// Как снимать формат буфера.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotKind {
@@ -303,15 +310,19 @@ pub fn clear() -> bool {
     ok
 }
 
-pub fn set_text(text: &str) -> bool {
+pub fn set_text(text: &str) -> SetTextOutcome {
     if !open_clipboard() {
-        return false;
+        return SetTextOutcome::Failed {
+            sequence_changed_by_us: false,
+        };
     }
     if unsafe { EmptyClipboard() }.is_err() {
         unsafe {
             let _ = CloseClipboard();
         }
-        return false;
+        return SetTextOutcome::Failed {
+            sequence_changed_by_us: false,
+        };
     }
 
     let mut data = text.encode_utf16().collect::<Vec<u16>>();
@@ -326,7 +337,13 @@ pub fn set_text(text: &str) -> bool {
     unsafe {
         let _ = CloseClipboard();
     }
-    ok
+    if ok {
+        SetTextOutcome::Success
+    } else {
+        SetTextOutcome::Failed {
+            sequence_changed_by_us: true,
+        }
+    }
 }
 
 /// Заполняет буфер текстом и CF_DIB. Используется `--correcttest`.

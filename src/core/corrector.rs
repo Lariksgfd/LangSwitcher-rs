@@ -127,32 +127,44 @@ pub fn plan_conversion(
     }
 }
 
-/// Опрос буфера по sequence number с ограниченным числом попыток.
+/// Результат опроса буфера.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollOutcome {
+    Text(String),
+    Timeout,
+    Cancelled,
+}
+
+/// Опрос буфера по sequence number с отменой и ограниченным числом попыток.
 pub fn poll_copied_text<S, T, D>(
     initial_sequence: u32,
     attempts: u32,
+    cancel: &AtomicBool,
     mut delay: D,
     mut sequence: S,
     mut text: T,
-) -> Option<String>
+) -> PollOutcome
 where
     S: FnMut() -> u32,
     T: FnMut() -> Option<String>,
-    D: FnMut(),
+    D: FnMut() -> bool,
 {
     let attempts = attempts.max(1);
     for attempt in 0..attempts {
+        if is_cancelled(cancel) {
+            return PollOutcome::Cancelled;
+        }
         if sequence() != initial_sequence
             && let Some(text) = text()
             && !text.is_empty()
         {
-            return Some(text);
+            return PollOutcome::Text(text);
         }
-        if attempt + 1 < attempts {
-            delay();
+        if attempt + 1 < attempts && !delay() {
+            return PollOutcome::Cancelled;
         }
     }
-    None
+    PollOutcome::Timeout
 }
 
 #[cfg(windows)]
@@ -232,7 +244,7 @@ trait CorrectorIo {
     fn select_left(&self, words: usize) -> bool;
     fn copy(&self) -> bool;
     fn text(&self) -> Option<String>;
-    fn set_text(&self, text: &str) -> bool;
+    fn set_text(&self, text: &str) -> clipboard::SetTextOutcome;
     fn restore(&self, snapshot: Self::Snapshot) -> bool;
     fn convert(&self, text: &str, source: Hkl, target: Hkl) -> Option<String>;
     fn switch_layout(&self, target: Hkl, foreground: isize) -> bool;
@@ -285,7 +297,7 @@ impl CorrectorIo for Win32CorrectorIo {
         clipboard::text()
     }
 
-    fn set_text(&self, text: &str) -> bool {
+    fn set_text(&self, text: &str) -> clipboard::SetTextOutcome {
         clipboard::set_text(text)
     }
 
@@ -429,11 +441,28 @@ fn run_with_io<I: CorrectorIo>(
         return Err(CorrectError::FocusChanged);
     }
 
-    if !io.set_text(&converted) {
-        let _ = io.release_modifiers();
-        restore_if_unchanged(io, snapshot.take(), RestoreGuard::new(copy_sequence));
-        log::warn!("corrector: clipboard write failed");
-        return Err(CorrectError::ClipboardWrite);
+    match io.set_text(&converted) {
+        clipboard::SetTextOutcome::Success => {}
+        clipboard::SetTextOutcome::Failed {
+            sequence_changed_by_us: true,
+        } => {
+            let _ = io.release_modifiers();
+            if let Some(snapshot) = snapshot.take()
+                && !io.restore(snapshot)
+            {
+                log::warn!("corrector: clipboard restore incomplete after own clear");
+            }
+            log::warn!("corrector: clipboard write failed after own clear");
+            return Err(CorrectError::ClipboardWrite);
+        }
+        clipboard::SetTextOutcome::Failed {
+            sequence_changed_by_us: false,
+        } => {
+            let _ = io.release_modifiers();
+            restore_if_unchanged(io, snapshot.take(), RestoreGuard::new(copy_sequence));
+            log::warn!("corrector: clipboard write failed");
+            return Err(CorrectError::ClipboardWrite);
+        }
     }
     let guard = RestoreGuard::new(io.sequence());
 
@@ -532,17 +561,24 @@ fn copy_now<I: CorrectorIo>(
     let text = poll_copied_text(
         after_clear,
         request.timings.poll_attempts,
-        || io.sleep(request.timings.poll_ms),
+        cancel,
+        || sleep_cancelable(io, cancel, request.timings.poll_ms),
         || io.sequence(),
         || io.text(),
     );
     *sequence = io.sequence();
 
-    if is_cancelled(cancel) {
-        return Err(CorrectError::Cancelled);
+    match text {
+        PollOutcome::Text(text) => {
+            check_focus(io, request)?;
+            Ok(Some(text))
+        }
+        PollOutcome::Timeout => {
+            check_focus(io, request)?;
+            Ok(None)
+        }
+        PollOutcome::Cancelled => Err(CorrectError::Cancelled),
     }
-    check_focus(io, request)?;
-    Ok(text)
 }
 
 #[cfg(windows)]
@@ -598,6 +634,19 @@ fn sleep_ms(ms: u64) {
     if ms > 0 {
         thread::sleep(Duration::from_millis(ms));
     }
+}
+
+fn sleep_cancelable<I: CorrectorIo>(io: &I, cancel: &AtomicBool, ms: u64) -> bool {
+    let mut remaining = ms;
+    while remaining > 0 {
+        if is_cancelled(cancel) {
+            return false;
+        }
+        let chunk = remaining.min(5);
+        io.sleep(chunk);
+        remaining -= chunk;
+    }
+    !is_cancelled(cancel)
 }
 
 /// Слот активного corrector worker с отменой и безопасным shutdown.
@@ -743,6 +792,7 @@ mod tests {
         text: Mutex<Option<String>>,
         set_ok: AtomicBool,
         set_changes_sequence: AtomicBool,
+        set_change_is_own: AtomicBool,
         sets: AtomicUsize,
         restores: AtomicUsize,
         converted: Mutex<Option<String>>,
@@ -769,6 +819,7 @@ mod tests {
                 text: Mutex::new(Some("ghbdtn".to_string())),
                 set_ok: AtomicBool::new(true),
                 set_changes_sequence: AtomicBool::new(false),
+                set_change_is_own: AtomicBool::new(false),
                 sets: AtomicUsize::new(0),
                 restores: AtomicUsize::new(0),
                 converted: Mutex::new(Some("привет".to_string())),
@@ -843,16 +894,20 @@ mod tests {
                 .clone()
         }
 
-        fn set_text(&self, _text: &str) -> bool {
+        fn set_text(&self, _text: &str) -> clipboard::SetTextOutcome {
             self.sets.fetch_add(1, Ordering::AcqRel);
             if self.set_ok.load(Ordering::Acquire) {
                 self.sequence.fetch_add(1, Ordering::AcqRel);
-                true
-            } else {
-                if self.set_changes_sequence.load(Ordering::Acquire) {
-                    self.sequence.fetch_add(1, Ordering::AcqRel);
+                clipboard::SetTextOutcome::Success
+            } else if self.set_changes_sequence.load(Ordering::Acquire) {
+                self.sequence.fetch_add(1, Ordering::AcqRel);
+                clipboard::SetTextOutcome::Failed {
+                    sequence_changed_by_us: self.set_change_is_own.load(Ordering::Acquire),
                 }
-                false
+            } else {
+                clipboard::SetTextOutcome::Failed {
+                    sequence_changed_by_us: false,
+                }
             }
         }
 
@@ -965,11 +1020,16 @@ mod tests {
         let mut sequence_index = 0;
         let mut text_index = 0;
         let mut delays = 0;
+        let cancel = AtomicBool::new(false);
 
         let text = poll_copied_text(
             10,
             3,
-            || delays += 1,
+            &cancel,
+            || {
+                delays += 1;
+                true
+            },
             || {
                 let value = sequences[sequence_index.min(sequences.len() - 1)];
                 sequence_index += 1;
@@ -982,16 +1042,47 @@ mod tests {
             },
         );
 
-        assert_eq!(text.as_deref(), Some("selected"));
+        assert_eq!(text, PollOutcome::Text("selected".to_string()));
         assert_eq!(delays, 2);
     }
 
     #[test]
     fn copy_poll_times_out_without_sequence_change() {
         let mut delays = 0;
-        let text = poll_copied_text(7, 4, || delays += 1, || 7, || Some("stale".to_string()));
-        assert_eq!(text, None);
+        let cancel = AtomicBool::new(false);
+        let text = poll_copied_text(
+            7,
+            4,
+            &cancel,
+            || {
+                delays += 1;
+                true
+            },
+            || 7,
+            || Some("stale".to_string()),
+        );
+        assert_eq!(text, PollOutcome::Timeout);
         assert_eq!(delays, 3);
+    }
+
+    #[test]
+    fn copy_poll_cancels_between_attempts() {
+        let cancel = AtomicBool::new(false);
+        let mut delays = 0;
+        let text = poll_copied_text(
+            10,
+            100,
+            &cancel,
+            || {
+                delays += 1;
+                cancel.store(true, Ordering::Release);
+                true
+            },
+            || 10,
+            || None,
+        );
+        assert_eq!(text, PollOutcome::Cancelled);
+        assert_eq!(delays, 1);
     }
 
     #[test]
@@ -1020,6 +1111,23 @@ mod tests {
         let result = run_with_io(request(), &fake, &cancel);
         assert!(matches!(result, Err(CorrectError::ClipboardWrite)));
         assert_eq!(fake.restores.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn set_text_failure_after_own_clear_restores_snapshot() {
+        let fake = FakeIo::new();
+        fake.set_ok.store(false, Ordering::Release);
+        fake.set_changes_sequence.store(true, Ordering::Release);
+        fake.set_change_is_own.store(true, Ordering::Release);
+        let cancel = AtomicBool::new(false);
+
+        let result = run_with_io(request(), &fake, &cancel);
+        assert!(matches!(result, Err(CorrectError::ClipboardWrite)));
+        assert_eq!(
+            fake.restores.load(Ordering::Acquire),
+            1,
+            "собственное изменение sequence должно разрешать restore"
+        );
     }
 
     #[test]
@@ -1088,6 +1196,44 @@ mod tests {
         assert!(control.shutdown(Duration::from_secs(1)));
         assert!(fake.restores.load(Ordering::Acquire) >= 1);
         assert!(control.shutdown(Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn cancel_during_poll_finishes_and_restores() {
+        let fake = Arc::new(FakeIo::new());
+        *fake.text.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        fake.sleep_ms.store(20, Ordering::Release);
+
+        let mut req = request();
+        req.timings.poll_attempts = 100;
+        req.timings.poll_ms = 200;
+
+        let control = WorkerControl::new();
+        let result = Arc::new(Mutex::new(None));
+        let worker_result = Arc::clone(&result);
+        let worker_fake = Arc::clone(&fake);
+        assert!(control.start(move |cancel| {
+            let outcome = run_with_io(req, &*worker_fake, &cancel);
+            *worker_result.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+        }));
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while fake.copies.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(fake.copies.load(Ordering::Acquire) > 0);
+
+        let started = Instant::now();
+        assert!(control.shutdown(Duration::from_millis(500)));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(fake.restores.load(Ordering::Acquire) >= 1);
+        assert!(matches!(
+            result
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref(),
+            Some(Err(CorrectError::Cancelled))
+        ));
     }
 
     #[test]
