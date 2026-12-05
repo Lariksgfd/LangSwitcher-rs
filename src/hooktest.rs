@@ -11,15 +11,13 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HWND};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     VIRTUAL_KEY, VK_LWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, MSG, PM_REMOVE, PeekMessageW, SW_SHOW,
-    SetForegroundWindow, ShowWindow, TranslateMessage, WM_QUIT,
+    DispatchMessageW, GetForegroundWindow, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
 };
 
 use crate::core::lang::{Hkl, Lang, lang_of};
@@ -29,10 +27,11 @@ use crate::platform::hook::{self, Hook};
 use crate::platform::layout_apply::{
     apply_layout_blocking, layout_of_window, request_layout, wait_for_workers,
 };
+use crate::platform::process;
 use crate::selftest::{create_test_window, destroy_test_window};
+use crate::test_focus;
 
 const WATCHDOG_SECS: u64 = 90;
-const OLD_PID: u32 = 13588;
 
 struct HookTestContext {
     test_hwnd: AtomicIsize,
@@ -543,22 +542,22 @@ fn passive_step(context: &PassiveContext, step: i32) {
 }
 
 fn warn_old_instance() {
-    if old_instance_alive() {
-        log::warn!("passive: PID {OLD_PID} жив, возможны два хука; passive продолжает без падения");
-    } else {
-        log::info!("passive: PID {OLD_PID} не обнаружен");
-    }
-}
-
-fn old_instance_alive() -> bool {
-    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, OLD_PID) } {
-        Ok(handle) => {
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
-            true
+    match process::find_instances(process::LANG_SWITCHER_EXE, std::process::id()) {
+        Ok(instances) if instances.is_empty() => {
+            log::info!("passive: другие LangSwitcher.exe не обнаружены");
         }
-        Err(_) => unsafe { GetLastError() == ERROR_ACCESS_DENIED },
+        Ok(instances) => {
+            for instance in &instances {
+                log::warn!(
+                    "passive: найден другой LangSwitcher.exe pid={} path={}; возможны два хука",
+                    instance.pid,
+                    instance.path.as_deref().unwrap_or("недоступен")
+                );
+            }
+        }
+        Err(error) => {
+            log::warn!("passive: не удалось проверить другие LangSwitcher.exe: {error}");
+        }
     }
 }
 
@@ -746,22 +745,7 @@ fn run_combo(
 }
 
 fn ensure_foreground(window: HWND) -> bool {
-    if unsafe { GetForegroundWindow() } == window {
-        return true;
-    }
-
-    for _ in 0..5 {
-        unsafe {
-            let _ = ShowWindow(window, SW_SHOW);
-            let _ = SetForegroundWindow(window);
-        }
-        thread::sleep(Duration::from_millis(150));
-        if unsafe { GetForegroundWindow() } == window {
-            return true;
-        }
-    }
-
-    false
+    test_focus::activate_window(window, None, Duration::from_secs(3))
 }
 
 fn send_combo(with_shift: bool) {

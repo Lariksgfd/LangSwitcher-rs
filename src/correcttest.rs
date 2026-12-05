@@ -11,8 +11,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL,
     ES_AUTOVSCROLL, ES_MULTILINE, GetWindowTextW, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE,
-    PeekMessageW, RegisterClassW, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowTextW,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WNDCLASSW, WS_CHILD,
+    PeekMessageW, RegisterClassW, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WNDCLASSW, WS_CHILD,
     WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
@@ -22,6 +22,7 @@ use crate::core::corrector::{self, CorrectError, CorrectionRequest, CorrectorTim
 use crate::core::lang::Hkl;
 use crate::core::layouts::collect_layouts;
 use crate::platform::{clipboard, layout_apply};
+use crate::test_focus;
 
 const TEST_CLASS: PCWSTR = w!("LangSwitcherCorrectTestTarget");
 const TEST_TITLE: PCWSTR = w!("LangSwitcher correcttest");
@@ -69,6 +70,12 @@ pub fn run() -> i32 {
             return 1;
         }
     };
+    if !window.focus_edit() {
+        log::error!("correcttest: не удалось активировать тестовое окно/edit");
+        window.destroy();
+        let _ = clipboard::restore(original);
+        return 1;
+    }
 
     let config = Config::default();
     let timings = CorrectorTimings::from(&config.corrector);
@@ -159,14 +166,26 @@ fn run_scenario(
     dib: &[u8],
     timings: CorrectorTimings,
 ) -> ScenarioResult {
-    window.focus_edit();
+    if !window.focus_edit() {
+        log::error!(
+            "correcttest {}: не удалось активировать тестовое окно/edit",
+            scenario.name
+        );
+        return ScenarioResult::Fail;
+    }
     if !window.set_layout(scenario.layout) {
         log::error!("correcttest {}: layout apply failed", scenario.name);
         return ScenarioResult::Fail;
     }
     window.set_text(scenario.text);
     window.caret_end();
-    window.focus_edit();
+    if !window.focus_edit() {
+        log::error!(
+            "correcttest {}: edit потерял фокус перед corrector",
+            scenario.name
+        );
+        return ScenarioResult::Fail;
+    }
 
     if !clipboard::replace_with_text_and_dib(CLIP_MARKER, dib) {
         log::error!("correcttest {}: clipboard seed failed", scenario.name);
@@ -233,14 +252,20 @@ fn run_scenario(
 }
 
 fn run_focus_cancel(window: &TestWindow, dib: &[u8], timings: CorrectorTimings) -> ScenarioResult {
-    window.focus_edit();
+    if !window.focus_edit() {
+        log::error!("correcttest focus-cancel: не удалось активировать тестовое окно/edit");
+        return ScenarioResult::Fail;
+    }
     if !window.set_layout(EN) {
         log::error!("correcttest focus-cancel: layout apply failed");
         return ScenarioResult::Fail;
     }
     window.set_text("ghbdtn");
     window.caret_end();
-    window.focus_edit();
+    if !window.focus_edit() {
+        log::error!("correcttest focus-cancel: edit потерял фокус перед corrector");
+        return ScenarioResult::Fail;
+    }
 
     if !clipboard::replace_with_text_and_dib(CLIP_MARKER, dib) {
         log::error!("correcttest focus-cancel: clipboard seed failed");
@@ -261,7 +286,10 @@ fn run_focus_cancel(window: &TestWindow, dib: &[u8], timings: CorrectorTimings) 
         timings,
     };
 
-    window.focus_parent();
+    if !window.focus_parent() {
+        log::error!("correcttest focus-cancel: не удалось перевести фокус с edit");
+        return ScenarioResult::Fail;
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
     let worker = thread::spawn(move || corrector::run_cancellable(request, worker_cancel));
@@ -274,7 +302,7 @@ fn run_focus_cancel(window: &TestWindow, dib: &[u8], timings: CorrectorTimings) 
     let result = match outcome {
         WaitOutcome::Hung => {
             log::error!("correcttest focus-cancel: worker hung");
-            window.focus_edit();
+            let _ = window.focus_edit();
             return ScenarioResult::Hung;
         }
         WaitOutcome::Finished(result) => result,
@@ -293,7 +321,7 @@ fn run_focus_cancel(window: &TestWindow, dib: &[u8], timings: CorrectorTimings) 
         text_ok,
         clipboard_ok
     );
-    window.focus_edit();
+    let _ = window.focus_edit();
     if pass {
         ScenarioResult::Pass
     } else {
@@ -397,9 +425,8 @@ impl TestWindow {
 
         unsafe {
             let _ = ShowWindow(parent, SW_SHOW);
-            let _ = SetForegroundWindow(parent);
-            let _ = SetFocus(Some(edit));
         }
+        let _ = test_focus::activate_window(parent, Some(edit), Duration::from_secs(3));
         pump_messages();
         thread::sleep(Duration::from_millis(100));
         Ok(Self { parent, edit })
@@ -411,22 +438,21 @@ impl TestWindow {
         }
     }
 
-    fn focus_edit(&self) {
-        unsafe {
-            let _ = SetForegroundWindow(self.parent);
-            let _ = SetFocus(Some(self.edit));
-        }
+    fn focus_edit(&self) -> bool {
+        let focused = test_focus::activate_test_window(self.parent, self.edit);
         pump_messages();
         thread::sleep(Duration::from_millis(50));
+        focused
     }
 
-    fn focus_parent(&self) {
+    fn focus_parent(&self) -> bool {
+        let foreground = test_focus::activate_window(self.parent, None, Duration::from_secs(3));
         unsafe {
-            let _ = SetForegroundWindow(self.parent);
             let _ = SetFocus(Some(self.parent));
         }
         pump_messages();
         thread::sleep(Duration::from_millis(50));
+        foreground && test_focus::focused_window(self.parent) != Some(self.edit)
     }
 
     fn set_layout(&self, layout: Hkl) -> bool {
