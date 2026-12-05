@@ -147,10 +147,10 @@ pub fn focused_window(target: HWND) -> Option<HWND> {
     if target.is_invalid() {
         return None;
     }
-    let mut thread = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(target, Some(&mut thread));
-    }
+    // Return value GetWindowThreadProcessId — это THREAD id создателя окна;
+    // out-параметр (второй аргумент) — PROCESS id. GetGUIThreadInfo требует
+    // именно thread id, поэтому берём return value, а не out-параметр.
+    let thread = unsafe { GetWindowThreadProcessId(target, None) };
     if thread == 0 {
         return None;
     }
@@ -187,12 +187,12 @@ struct AttemptReport {
 }
 
 fn attempt_report(target: HWND, active: bool) -> AttemptReport {
-    let mut thread = 0u32;
-    if !target.is_invalid() {
-        unsafe {
-            GetWindowThreadProcessId(target, Some(&mut thread));
-        }
-    }
+    // Return value — thread id создателя окна, out-параметр — process id.
+    let thread = if target.is_invalid() {
+        0
+    } else {
+        unsafe { GetWindowThreadProcessId(target, None) }
+    };
     AttemptReport {
         active,
         foreground: unsafe { GetForegroundWindow() }.0 as isize,
@@ -260,16 +260,14 @@ fn activate_once(target: HWND, focus: Option<HWND>) -> AttemptReport {
 
     let foreground = unsafe { GetForegroundWindow() };
     let foreground_is_target = foreground == target;
-    let mut foreground_thread = 0u32;
-    if !foreground.is_invalid() {
-        unsafe {
-            GetWindowThreadProcessId(foreground, Some(&mut foreground_thread));
-        }
-    }
-    let mut target_thread = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(target, Some(&mut target_thread));
-    }
+    // AttachThreadInput требует thread id: return value, НЕ out-параметр
+    // (out-параметр — это process id).
+    let foreground_thread = if foreground.is_invalid() {
+        0
+    } else {
+        unsafe { GetWindowThreadProcessId(foreground, None) }
+    };
+    let target_thread = unsafe { GetWindowThreadProcessId(target, None) };
 
     let current = unsafe { GetCurrentThreadId() };
     let threads = attachment_targets(current, &[foreground_thread, target_thread]);
