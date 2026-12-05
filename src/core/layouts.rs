@@ -46,21 +46,28 @@ pub fn next_layout_for(set: &LayoutSet, current: Hkl, shift: bool) -> Hkl {
     }
 }
 
-/// Читает системный список раскладок (до 64 штук) и собирает [`LayoutSet`].
+/// Читает все системные раскладки (до 64 штук) в порядке системы.
 #[cfg(windows)]
-pub fn collect_layouts() -> LayoutSet {
+pub fn collect_all_layouts() -> Vec<Hkl> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayoutList, HKL};
 
     let mut raw = [HKL(std::ptr::null_mut()); 64];
     let count = unsafe { GetKeyboardLayoutList(Some(&mut raw)) };
     if count <= 0 {
-        return LayoutSet::default();
+        return Vec::new();
     }
 
-    let list = raw[..count as usize]
+    raw[..count as usize]
         .iter()
-        .map(|hkl| Hkl::from_win32(*hkl));
-    LayoutSet::from_list(list)
+        .map(|hkl| Hkl::from_win32(*hkl))
+        .filter(|hkl| !hkl.is_none())
+        .collect()
+}
+
+/// Читает системный список раскладок и собирает [`LayoutSet`].
+#[cfg(windows)]
+pub fn collect_layouts() -> LayoutSet {
+    LayoutSet::from_list(collect_all_layouts())
 }
 
 #[cfg(test)]

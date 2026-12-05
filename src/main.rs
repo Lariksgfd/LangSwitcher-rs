@@ -1,18 +1,19 @@
 #![windows_subsystem = "windows"]
 
+mod app;
 mod cli;
 mod config;
 mod core;
+mod hooktest;
 mod logging;
+mod platform;
+mod selftest;
 
-use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, TranslateMessage,
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
 use config::Config;
-use core::lang::{Hkl, lang_of};
-use core::layouts::{collect_layouts, next_layout_for};
-use core::script::CyrillicDefault;
 
 fn main() {
     let _ = logging::init(log::LevelFilter::Info);
@@ -28,80 +29,95 @@ fn main() {
         }
     };
 
-    match action {
+    let code = match action {
         cli::Action::Version => {
             let version = format!("{} {}", cli::BINARY_NAME, cli::VERSION);
             log::info!("запрошена версия: {version}");
             cli::print_line(&version);
+            0
         }
         cli::Action::Help => {
             log::info!("запрошена справка");
             cli::print_line(&cli::usage());
+            0
         }
         cli::Action::DumpMaps => {
             log::info!("запрошен дамп карт раскладок");
             core::convert::dump_maps_to_log();
             log::info!("дамп карт раскладок завершён");
+            0
+        }
+        cli::Action::Quit => {
+            log::info!("запрошена остановка работающего экземпляра");
+            let ok = platform::single_instance::request_quit();
+            if !ok {
+                cli::print_line("LangSwitcher не запущен");
+            }
+            if ok { 0 } else { 1 }
+        }
+        cli::Action::Reload => {
+            log::info!("запрошена перезагрузка конфига");
+            let ok = platform::single_instance::request_reload();
+            if !ok {
+                cli::print_line("LangSwitcher не запущен");
+            }
+            if ok { 0 } else { 1 }
+        }
+        cli::Action::Install => match platform::autostart::install() {
+            Ok(()) => {
+                cli::print_line("автозагрузка установлена");
+                0
+            }
+            Err(error) => {
+                log::error!("{error}");
+                cli::print_line(&error.to_string());
+                1
+            }
+        },
+        cli::Action::Uninstall => match platform::autostart::uninstall() {
+            Ok(()) => {
+                cli::print_line("автозагрузка удалена");
+                0
+            }
+            Err(error) => {
+                log::error!("{error}");
+                cli::print_line(&error.to_string());
+                1
+            }
+        },
+        cli::Action::Selftest => {
+            enable_dpi_awareness();
+            let code = selftest::run();
+            cli::print_line(if code == 0 {
+                "selftest PASS"
+            } else {
+                "selftest FAIL"
+            });
+            code
+        }
+        cli::Action::HookTest => {
+            enable_dpi_awareness();
+            let code = hooktest::run();
+            cli::print_line(if code == 0 {
+                "hooktest PASS"
+            } else {
+                "hooktest FAIL"
+            });
+            code
         }
         cli::Action::Run => {
-            startup_diagnostics();
-            run_message_loop();
+            enable_dpi_awareness();
+            app::run(Config::default_path())
         }
-    }
+    };
+
+    std::process::exit(code);
 }
 
-/// Логирует раскладки и конфиг на старте. Пользовательский текст не пишется.
-fn startup_diagnostics() {
-    let config_path = Config::default_path();
-    let config = Config::load_or_default(&config_path);
-    log::info!("конфиг {}: {}", config_path.display(), config.summary());
-
-    let layouts = collect_layouts();
-    log::info!(
-        "раскладки: EN={}, RU={}, UA={}",
-        describe_layout(layouts.en),
-        describe_layout(layouts.ru),
-        describe_layout(layouts.uk)
-    );
-
-    let from_en = layouts.en.unwrap_or(Hkl::NONE);
-    let from_ru = layouts.ru.unwrap_or(Hkl::NONE);
-    let from_ua = layouts.uk.unwrap_or(Hkl::NONE);
-    log::info!(
-        "Win+Space: EN->{}, RU->{}, UA->{}",
-        lang_of(next_layout_for(&layouts, from_en, false)).label(),
-        lang_of(next_layout_for(&layouts, from_ru, false)).label(),
-        lang_of(next_layout_for(&layouts, from_ua, false)).label()
-    );
-
-    let default_cyrillic: CyrillicDefault = config.corrector.default_cyrillic.into();
-    let target = core::script::choose_cyrillic_layout(&layouts, Hkl::NONE, "", default_cyrillic);
-    log::info!("цель автозамены по умолчанию: {}", describe_layout(target));
-}
-
-/// Формат `LABEL@0xHANDLE` для логов.
-fn describe_layout(hkl: Option<Hkl>) -> String {
-    match hkl {
-        Some(hkl) => format!("{}@0x{:X}", lang_of(hkl).label(), hkl.raw()),
-        None => "нет".to_string(),
+fn enable_dpi_awareness() {
+    if let Err(error) =
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
+    {
+        log::debug!("DPI awareness уже установлен или недоступен: {error}");
     }
-}
-
-/// Пустой цикл сообщений: окно индикатора и хук подключаются на Этапе 2.
-fn run_message_loop() {
-    log::info!("message loop запущен");
-    let mut message = MSG::default();
-
-    unsafe {
-        loop {
-            let result = GetMessageW(&mut message, None, 0, 0);
-            if result.0 == 0 || result.0 == -1 {
-                break;
-            }
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-
-    log::info!("message loop завершён");
 }

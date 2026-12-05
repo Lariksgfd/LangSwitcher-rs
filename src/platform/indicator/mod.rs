@@ -1,0 +1,496 @@
+//! Всплывающий индикатор раскладки: неактивируемое layered-окно.
+
+pub mod render;
+pub mod theme;
+
+use std::ffi::c_void;
+use std::ptr;
+use std::time::Instant;
+
+use thiserror::Error;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, EndPaint, FW_NORMAL, HBRUSH, HFONT, HGDIOBJ,
+    InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, UpdateWindow,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
+    GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, KillTimer,
+    LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNA,
+    SWP_NOACTIVATE, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WM_DESTROY, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::config::{Config, IndicatorConfig};
+use crate::core::lang::Hkl;
+use crate::core::layouts::collect_all_layouts;
+use crate::platform::{hook, monitors};
+
+use self::render::PaintParams;
+use self::theme::Theme;
+
+const INDICATOR_CLASS: PCWSTR = w!("LangSwitcherIndicator");
+const INDICATOR_TITLE: PCWSTR = w!("LangSwitcher");
+const TIMER_HIDE: usize = 1;
+const BASE_WIDTH: f64 = 140.0;
+const BASE_ROW: f64 = 28.0;
+const BASE_PADDING: f64 = 8.0;
+const BASE_RADIUS: f64 = 4.0;
+const BASE_FONT: f64 = 15.0;
+
+/// Метрики окна в физических пикселях с учётом DPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Metrics {
+    pub width: i32,
+    pub height: i32,
+    pub padding: i32,
+    pub row_height: i32,
+    pub radius: i32,
+    pub font_height: i32,
+}
+
+impl Metrics {
+    /// Считает размеры для `count` строк при масштабе `scale` (1.0 = 96 DPI).
+    pub fn for_layouts(count: usize, scale: f64) -> Self {
+        let scale = scale.clamp(0.5, 4.0);
+        let padding = (BASE_PADDING * scale).round() as i32;
+        let row_height = (BASE_ROW * scale).round() as i32;
+        let rows = count.max(1) as i32;
+        Self {
+            width: (BASE_WIDTH * scale).round() as i32,
+            height: padding * 2 + row_height * rows,
+            padding,
+            row_height,
+            radius: (BASE_RADIUS * scale).round().max(1.0) as i32,
+            font_height: -((BASE_FONT * scale).round() as i32),
+        }
+    }
+}
+
+struct IndicatorState {
+    config: IndicatorConfig,
+    layouts: Vec<Hkl>,
+    highlight: Hkl,
+    visible: bool,
+    shown_at: Instant,
+    theme: Theme,
+    metrics: Metrics,
+    bg: HBRUSH,
+    frame: HBRUSH,
+    font: HFONT,
+}
+
+impl IndicatorState {
+    fn new(config: &Config) -> Self {
+        let indicator = config.indicator.clone();
+        Self {
+            theme: Theme::load(indicator.theme, &indicator.accent),
+            config: indicator,
+            layouts: Vec::new(),
+            highlight: Hkl::NONE,
+            visible: false,
+            shown_at: Instant::now(),
+            metrics: Metrics::for_layouts(1, 1.0),
+            bg: HBRUSH(ptr::null_mut()),
+            frame: HBRUSH(ptr::null_mut()),
+            font: HFONT(ptr::null_mut()),
+        }
+    }
+
+    fn show(&mut self, hwnd: HWND, highlight: Hkl) {
+        self.layouts = collect_all_layouts();
+        if self.layouts.is_empty() {
+            log::warn!("индикатор: не найдено ни одной раскладки");
+            return;
+        }
+
+        self.highlight = highlight;
+        self.refresh_resources();
+        self.place_and_size(hwnd);
+
+        if let Err(error) =
+            unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), self.config.opacity, LWA_ALPHA) }
+        {
+            log::warn!("индикатор: прозрачность не применилась: {error}");
+        }
+
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            let _ = UpdateWindow(hwnd);
+        }
+
+        self.visible = true;
+        self.shown_at = Instant::now();
+        let _ = unsafe { KillTimer(Some(hwnd), TIMER_HIDE) };
+        if !hook::win_down() {
+            let delay = self.config.hide_delay_ms.clamp(50, 5000);
+            unsafe {
+                let _ = SetTimer(Some(hwnd), TIMER_HIDE, delay, None);
+            }
+        }
+    }
+
+    fn hide(&mut self, hwnd: HWND) {
+        if !self.visible {
+            return;
+        }
+        let _ = unsafe { KillTimer(Some(hwnd), TIMER_HIDE) };
+
+        let elapsed = self.shown_at.elapsed().as_millis() as u32;
+        if elapsed < self.config.min_visible_ms {
+            let remaining = (self.config.min_visible_ms - elapsed).max(1);
+            unsafe {
+                let _ = SetTimer(Some(hwnd), TIMER_HIDE, remaining, None);
+            }
+        } else {
+            self.hide_now(hwnd);
+        }
+    }
+
+    fn hide_now(&mut self, hwnd: HWND) {
+        let _ = unsafe { KillTimer(Some(hwnd), TIMER_HIDE) };
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        self.visible = false;
+        self.highlight = Hkl::NONE;
+    }
+
+    fn refresh(&mut self, hwnd: HWND) {
+        if self.layouts.is_empty() {
+            return;
+        }
+        self.refresh_resources();
+        if self.visible {
+            self.place_and_size(hwnd);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                let _ = UpdateWindow(hwnd);
+            }
+        }
+    }
+
+    fn refresh_theme(&mut self, hwnd: HWND) {
+        self.refresh(hwnd);
+    }
+
+    fn paint(&self, hwnd: HWND, hdc: windows::Win32::Graphics::Gdi::HDC) {
+        let mut rect = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
+            return;
+        }
+        let params = PaintParams {
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+            layouts: &self.layouts,
+            highlight: self.highlight,
+            theme: &self.theme,
+            metrics: &self.metrics,
+            font: self.font,
+            bg: self.bg,
+            frame: self.frame,
+            language_code: self.config.language_code,
+        };
+        render::paint(hdc, &params);
+    }
+
+    fn refresh_resources(&mut self) {
+        let area = monitors::area(self.config.monitor);
+        self.metrics = Metrics::for_layouts(self.layouts.len(), area.scale);
+        self.theme = Theme::load(self.config.theme, &self.config.accent);
+        self.delete_gdi();
+
+        self.bg = unsafe { CreateSolidBrush(self.theme.bg) };
+        self.frame = unsafe { CreateSolidBrush(self.theme.frame) };
+        self.font = unsafe {
+            CreateFontW(
+                self.metrics.font_height,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                u32::from(DEFAULT_PITCH.0),
+                w!("Segoe UI"),
+            )
+        };
+        if self.font.0.is_null() {
+            log::warn!("индикатор: не удалось создать шрифт Segoe UI");
+        }
+    }
+
+    fn place_and_size(&self, hwnd: HWND) {
+        let area = monitors::area(self.config.monitor);
+        let (x, y) = monitors::center(&area, self.metrics.width, self.metrics.height);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                self.metrics.width,
+                self.metrics.height,
+                SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn delete_gdi(&mut self) {
+        if !self.bg.0.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.bg.0));
+            }
+            self.bg = HBRUSH(ptr::null_mut());
+        }
+        if !self.frame.0.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.frame.0));
+            }
+            self.frame = HBRUSH(ptr::null_mut());
+        }
+        if !self.font.0.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.font.0));
+            }
+            self.font = HFONT(ptr::null_mut());
+        }
+    }
+}
+
+impl Drop for IndicatorState {
+    fn drop(&mut self) {
+        self.delete_gdi();
+    }
+}
+
+/// Окно индикатора; живёт в UI-потоке.
+pub struct Indicator {
+    hwnd: HWND,
+    state: Box<IndicatorState>,
+}
+
+impl Indicator {
+    /// Создаёт скрытое layered/topmost окно.
+    pub fn create(config: &Config) -> Result<Self, IndicatorError> {
+        let instance = unsafe { GetModuleHandleW(None) }?;
+        let hinstance = HINSTANCE(instance.0);
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+
+        let window_class = WNDCLASSW {
+            lpfnWndProc: Some(indicator_proc),
+            hInstance: hinstance,
+            hCursor: cursor,
+            lpszClassName: INDICATOR_CLASS,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&window_class);
+        }
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT,
+                INDICATOR_CLASS,
+                INDICATOR_TITLE,
+                WS_POPUP,
+                0,
+                0,
+                140,
+                100,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }?;
+
+        if let Err(error) = unsafe {
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), config.indicator.opacity, LWA_ALPHA)
+        } {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(IndicatorError::Windows(error));
+        }
+
+        let corner = DWMWCP_ROUND;
+        if let Err(error) = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const DWM_WINDOW_CORNER_PREFERENCE as *const c_void,
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            )
+        } {
+            log::debug!("индикатор: DWM rounded corners недоступны: {error}");
+        }
+
+        let mut state = Box::new(IndicatorState::new(config));
+        unsafe {
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                (&mut *state as *mut IndicatorState).cast::<c_void>() as isize,
+            );
+        }
+
+        Ok(Self { hwnd, state })
+    }
+
+    /// Обновляет конфиг без пересоздания окна.
+    pub fn set_config(&mut self, config: &Config) {
+        self.state.config = config.indicator.clone();
+        if self.state.visible {
+            let _ = unsafe {
+                SetLayeredWindowAttributes(
+                    self.hwnd,
+                    COLORREF(0),
+                    self.state.config.opacity,
+                    LWA_ALPHA,
+                )
+            };
+            self.state.refresh(self.hwnd);
+        } else {
+            self.state.refresh_theme(self.hwnd);
+        }
+    }
+
+    /// Показывает индикатор с подсветкой `highlight`.
+    pub fn show(&mut self, highlight: Hkl) {
+        self.state.show(self.hwnd, highlight);
+    }
+
+    /// Скрывает индикатор с учётом min-visible.
+    pub fn hide(&mut self) {
+        self.state.hide(self.hwnd);
+    }
+
+    /// Скрывает немедленно (shutdown/selftest).
+    pub fn hide_now(&mut self) {
+        self.state.hide_now(self.hwnd);
+    }
+
+    /// Реальная видимость окна через Win32.
+    pub fn is_visible(&self) -> bool {
+        !self.hwnd.is_invalid() && unsafe { IsWindowVisible(self.hwnd) }.0 != 0
+    }
+}
+
+impl Drop for Indicator {
+    fn drop(&mut self) {
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// Ошибка создания индикатора.
+#[derive(Debug, Error)]
+pub enum IndicatorError {
+    #[error("индикатор: {0}")]
+    Windows(#[from] windows::core::Error),
+}
+
+unsafe extern "system" fn indicator_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut IndicatorState;
+    if raw.is_null() {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let state = unsafe { &mut *raw };
+
+    match message {
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
+            state.paint(hwnd, hdc);
+            unsafe {
+                let _ = EndPaint(hwnd, &paint);
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_TIMER => {
+            if wparam.0 == TIMER_HIDE {
+                state.hide_now(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_DPICHANGED => {
+            state.refresh(hwnd);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+            state.refresh_theme(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_scale_with_dpi() {
+        let at_100 = Metrics::for_layouts(3, 1.0);
+        assert_eq!(at_100.width, 140);
+        assert_eq!(at_100.height, 16 + 28 * 3);
+        assert_eq!(at_100.padding, 8);
+        assert_eq!(at_100.row_height, 28);
+        assert_eq!(at_100.radius, 4);
+        assert_eq!(at_100.font_height, -15);
+
+        let at_150 = Metrics::for_layouts(3, 1.5);
+        assert_eq!(at_150.width, 210);
+        assert_eq!(at_150.height, 24 + 42 * 3);
+        assert_eq!(at_150.padding, 12);
+        assert_eq!(at_150.row_height, 42);
+        assert_eq!(at_150.radius, 6);
+        assert_eq!(at_150.font_height, -23);
+    }
+
+    #[test]
+    fn metrics_keep_at_least_one_row() {
+        let metrics = Metrics::for_layouts(0, 1.0);
+        assert_eq!(metrics.height, 16 + 28);
+    }
+
+    #[test]
+    fn scale_is_clamped_to_sane_range() {
+        assert_eq!(Metrics::for_layouts(1, 0.0), Metrics::for_layouts(1, 0.5));
+        assert_eq!(Metrics::for_layouts(1, 10.0), Metrics::for_layouts(1, 4.0));
+    }
+}

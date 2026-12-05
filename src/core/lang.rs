@@ -29,9 +29,14 @@ impl Hkl {
         self.0 == 0
     }
 
+    /// Language id из младшего слова handle (`LOWORD(hkl)`).
+    pub const fn lang_id(self) -> u16 {
+        self.0 as u16
+    }
+
     /// Primary language id из младшего слова handle (`LOWORD(hkl) & 0x3FF`).
     pub const fn primary_lang_id(self) -> u16 {
-        (self.0 as u16) & 0x03ff
+        self.lang_id() & 0x03ff
     }
 
     /// Преобразует Win32 `HKL` в чистую обёртку.

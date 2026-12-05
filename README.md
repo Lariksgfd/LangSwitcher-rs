@@ -1,19 +1,19 @@
 # LangSwitcher (Rust)
 
 Переписывание C++-версии LangSwitcher на Rust: глобальный `Win+Space` для
-переключения раскладки, индикатор выбора языка, автозамена слова по `Pause` /
-`ScrollLock`, автозагрузка и синглтон. Без GUI-фреймворков — только Win32 и GDI+.
+переключения раскладки, индикатор выбора языка, звук, автозагрузка и синглтон.
+Без GUI-фреймворков — только Win32 и GDI+.
 
 Полный план: [docs/plans/2026-12-05-langswitcher-rust.md](docs/plans/2026-12-05-langswitcher-rust.md).
 
 ## Статус
 
-- Этап 0: каркас, CLI, файловый логгер, пустой message loop.
+- Этап 0: каркас, CLI, файловый логгер.
 - Этап 1: чистое ядро — раскладки, динамическая карта конвертации, конфиг TOML.
-- Этапы 2–5 (хук, индикатор, автозамена, приёмка) — впереди.
-
-Сейчас работают `--version`, `--help` и диагностика `--dump-maps`; само
-переключение раскладки подключается на Этапе 2.
+- Этап 2: `WH_KEYBOARD_LL`, применение раскладки, индикатор (GDI+, DWM,
+  DPI, тема/акцент), звук, синглтон, автозагрузка, `--selftest`/`--hooktest`.
+- Этап 3 (автозамена `Pause`/`ScrollLock`) — впереди; сейчас эти клавиши
+  не перехватываются.
 
 ## Сборка
 
@@ -29,15 +29,61 @@ cargo build --release
 ## Аргументы
 
 ```text
-LangSwitcher              запустить в фоне
-LangSwitcher --version    показать версию
-LangSwitcher --help       показать справку
-LangSwitcher --dump-maps  выгрузить карты раскладок в лог (диагностика)
+LangSwitcher               запустить в фоне
+LangSwitcher --version     показать версию
+LangSwitcher --help        показать справку
+LangSwitcher --quit        остановить работающий экземпляр
+LangSwitcher --reload      перечитать конфиг
+LangSwitcher --install     добавить в автозагрузку HKCU\Run
+LangSwitcher --uninstall   убрать из автозагрузки
+LangSwitcher --dump-maps   выгрузить карты раскладок в лог (диагностика)
+LangSwitcher --selftest    проверить индикатор и раскладки без хука
+LangSwitcher --hooktest    интеграционный тест хука (нужен фокус, EN и RU)
 ```
 
+`--selftest` создаёт видимое тестовое окно и меняет раскладку только своему
+потоку, затем восстанавливает исходную. `--hooktest` реально шлёт
+`SendInput`-комбинации и требует остановленного старого `LangSwitcher.exe`;
+запускать его вручную при готовности, а не в фоне.
+
 Логи: `%LOCALAPPDATA%\LangSwitcher\logs\LangSwitcher.log`.
-Конфиг: `%APPDATA%\LangSwitcher\config.toml` — читается при запуске в фоне;
-отсутствующие поля берут значения по умолчанию, неизвестные игнорируются.
+Конфиг: `%APPDATA%\LangSwitcher\config.toml` — читается при запуске и по
+`--reload`; отсутствующие поля берут значения по умолчанию, неизвестные
+игнорируются.
+
+## Поведение
+
+- `Win+Space`: EN ↔ RU, из UA/другой — RU. Комбинация глотается, системный
+  переключатель и индикатор Windows не появляются.
+- `Shift+Win+Space`: UA, если украинская раскладка установлена. Если её нет,
+  текущая раскладка не меняется.
+- Повторный `Space` при зажатом `Win` листает от уже подсвеченного языка.
+- `Win` отпущен — индикатор скрывается; `min_visible_ms` не даёт ему мигнуть.
+- Индикатор: layered/topmost/toolwindow/noactivate/click-through, центр
+  foreground-монитора (или монитора под курсором по конфигу), DWM rounded
+  corners, тема `AppsUseLightTheme`, акцент из
+  `HKCU\Software\Microsoft\Windows\DWM\AccentColor`, Segoe UI, DPI-масштаб.
+- Код украинского — `UA` по умолчанию; `language_code = "uk"` в конфиге вернёт
+  `UK`.
+- Клик `assets/click.wav` встроен в exe через `include_bytes!` и играется из
+  памяти, временные файлы не создаются.
+- Второй экземпляр находит первый по скрытому окну-контроллеру и шлёт ему
+  `--reload`; `--quit`/`--reload` работают через то же окно.
+- Синглтон — `Local\LangSwitcher.SingleInstance`, автозагрузка — значение
+  `LangSwitcher` в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+  `--install`/`--uninstall` меняют реестр только по явной команде.
+
+## Известные ограничения
+
+- Старый C++ `LangSwitcher.exe` держит тот же мьютекс и хук. Перед запуском
+  Rust-версии его нужно остановить; иначе новая копия выйдет как второй
+  экземпляр и только отправит `reload`.
+- Elevated-окна и UIPI: `PostMessage`/`SendInput` могут блокироваться, как в
+  C++-версии (Task Manager, elevated-игры).
+- Exclusive fullscreen: индикатор может не отрисоваться; borderless надёжнее.
+- UWP/CoreWindow и некоторые античиты могут игнорировать LL-хук.
+- На Windows 10 нет DWM rounded corners — окно будет прямоугольным.
+- Автозамена `Pause`/`ScrollLock` появится на Этапе 3.
 
 ## Проверки
 
@@ -46,21 +92,36 @@ cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 cargo build --release
+.\target\release\LangSwitcher.exe --selftest
 ```
+
+`--hooktest` запускать отдельно, при остановленном старом экземпляре.
 
 ## Структура
 
 ```text
 src/
-  main.rs       — точка входа, message loop, стартовая диагностика
-  cli.rs        — аргументы и консольный вывод
-  logging.rs    — файловый логгер
-  config.rs     — TOML-конфиг, дефолты и валидация
+  main.rs              — точка входа, CLI, DPI awareness
+  app.rs               — сборка, message loop, команды, shutdown, restore
+  cli.rs               — аргументы и вывод в консоль/редирект
+  logging.rs           — файловый логгер
+  config.rs            — TOML-конфиг, дефолты и валидация
+  selftest.rs          — безопасная проверка без хука
+  hooktest.rs          — интеграционный тест хука с watchdog 90 с
   core/
-    lang.rs     — Lang, Hkl, lang_of
-    layouts.rs  — LayoutSet, collect_layouts, next_layout_for
-    convert.rs  — карты VK+Shift → char, convert_text
-    script.rs   — латиница/кириллица, выбор RU/UK
-docs/plans/     — план переписывания
-assets/         — ресурсы (click.wav)
+    lang.rs            — Lang, Hkl, lang_of
+    layouts.rs         — LayoutSet, collect_layouts, next_layout_for
+    convert.rs         — карты VK+Shift → char, convert_text
+    script.rs          — латиница/кириллица, выбор RU/UA
+  platform/
+    hook.rs            — WH_KEYBOARD_LL, атомарное состояние, swallow
+    layout_apply.rs    — PostMessage + проверка + fallback
+    controller.rs      — скрытое окно команд WM_APP
+    indicator/         — окно, GDI+ рендер, тема, DPI
+    monitors.rs        — выбор монитора и масштаб
+    sound.rs           — встроенный click.wav
+    single_instance.rs — мьютекс и команды первому экземпляру
+    autostart.rs       — HKCU Run
+docs/plans/            — план переписывания
+assets/                — ресурсы (click.wav)
 ```

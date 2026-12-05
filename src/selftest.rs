@@ -1,0 +1,212 @@
+//! `--selftest`: без установки хука проверяет индикатор и применение раскладки
+//! к собственному тестовому окну.
+
+use std::thread;
+use std::time::Duration;
+
+use thiserror::Error;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IDC_ARROW, LoadCursorW, MSG,
+    PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOW, SetForegroundWindow, ShowWindow,
+    TranslateMessage, WM_QUIT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::config::Config;
+use crate::core::lang::{Hkl, Lang, lang_of};
+use crate::core::layouts::collect_layouts;
+use crate::platform::indicator::Indicator;
+use crate::platform::indicator::render::GdiPlus;
+use crate::platform::layout_apply::{apply_layout, layout_of_window};
+
+const TEST_CLASS: PCWSTR = w!("LangSwitcherTestTarget");
+const TEST_TITLE: PCWSTR = w!("LangSwitcher test target");
+
+/// `0` — PASS, `1` — FAIL.
+pub fn run() -> i32 {
+    log::info!("selftest start");
+    let config = Config::load_or_default(&Config::default_path());
+
+    let _gdiplus = match GdiPlus::new() {
+        Ok(gdiplus) => gdiplus,
+        Err(error) => {
+            log::error!("selftest GDI+: {error}");
+            return 1;
+        }
+    };
+
+    let mut indicator = match Indicator::create(&config) {
+        Ok(indicator) => indicator,
+        Err(error) => {
+            log::error!("selftest indicator: {error}");
+            return 1;
+        }
+    };
+
+    let test_window = match create_test_window() {
+        Ok(window) => window,
+        Err(error) => {
+            log::error!("selftest test window: {error}");
+            return 1;
+        }
+    };
+
+    let layouts = collect_layouts();
+    let target = layouts
+        .en
+        .or(layouts.ru)
+        .or(layouts.uk)
+        .unwrap_or(Hkl::NONE);
+    let mut fails = 0u32;
+
+    indicator.show(target);
+    thread::sleep(Duration::from_millis(80));
+    let visible = indicator.is_visible();
+    log::info!("indicator shows: {}", if visible { "PASS" } else { "FAIL" });
+    if !visible {
+        fails += 1;
+    }
+
+    indicator.hide_now();
+    thread::sleep(Duration::from_millis(350));
+    let hidden = !indicator.is_visible();
+    log::info!("indicator hides: {}", if hidden { "PASS" } else { "FAIL" });
+    if !hidden {
+        fails += 1;
+    }
+
+    let original = layout_of_window(test_window);
+    log::info!("original layout: {}", lang_of(original).label());
+
+    let probes = [
+        (layouts.ru, Lang::Ru, "RU"),
+        (layouts.en, Lang::En, "EN"),
+        (layouts.uk, Lang::Uk, "UA"),
+    ];
+    for (layout, wanted, name) in probes {
+        let Some(layout) = layout else {
+            log::info!("switch {name}: SKIP (not installed)");
+            continue;
+        };
+
+        let applied = apply_layout(layout, Some(test_window));
+        pump_pending();
+        let now = layout_of_window(test_window);
+        let pass = lang_of(now) == wanted;
+        log::info!(
+            "switch {name}: {} (apply={}, got={})",
+            if pass { "PASS" } else { "FAIL" },
+            applied,
+            lang_of(now).label()
+        );
+        if !pass {
+            fails += 1;
+        }
+    }
+
+    if original.is_none() {
+        log::info!("restore original: SKIP (unknown layout)");
+    } else {
+        let applied = apply_layout(original, Some(test_window));
+        pump_pending();
+        let restored = lang_of(layout_of_window(test_window)) == lang_of(original);
+        log::info!(
+            "restore original: {} (apply={})",
+            if restored { "PASS" } else { "FAIL" },
+            applied
+        );
+        if !restored {
+            fails += 1;
+        }
+    }
+
+    indicator.hide_now();
+    destroy_test_window(test_window);
+    log::info!(
+        "selftest {} ({fails} fails)",
+        if fails == 0 { "PASS" } else { "FAIL" }
+    );
+
+    if fails == 0 { 0 } else { 1 }
+}
+
+/// Создаёт видимое тестовое окно на текущем потоке. Общее для selftest/hooktest.
+pub(crate) fn create_test_window() -> Result<HWND, TestWindowError> {
+    let instance = unsafe { GetModuleHandleW(None) }?;
+    let hinstance = HINSTANCE(instance.0);
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+
+    let window_class = WNDCLASSW {
+        lpfnWndProc: Some(test_proc),
+        hInstance: hinstance,
+        hCursor: cursor,
+        lpszClassName: TEST_CLASS,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassW(&window_class);
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            TEST_CLASS,
+            TEST_TITLE,
+            WS_OVERLAPPEDWINDOW,
+            80,
+            80,
+            420,
+            140,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+    }?;
+
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    thread::sleep(Duration::from_millis(100));
+    log::info!("test window создано");
+    Ok(hwnd)
+}
+
+/// Уничтожает тестовое окно.
+pub(crate) fn destroy_test_window(hwnd: HWND) {
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+fn pump_pending() {
+    let mut message = MSG::default();
+    while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.0 != 0 {
+        if message.message == WM_QUIT {
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+unsafe extern "system" fn test_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// Ошибка тестового окна.
+#[derive(Debug, Error)]
+pub enum TestWindowError {
+    #[error("тестовое окно: {0}")]
+    Windows(#[from] windows::core::Error),
+}

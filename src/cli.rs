@@ -18,6 +18,12 @@ pub enum Action {
     Version,
     Help,
     DumpMaps,
+    Quit,
+    Reload,
+    Install,
+    Uninstall,
+    Selftest,
+    HookTest,
 }
 
 /// Неизвестный аргумент командной строки.
@@ -58,6 +64,12 @@ where
         "--version" | "-v" => Action::Version,
         "--help" | "-h" | "/?" => Action::Help,
         "--dump-maps" => Action::DumpMaps,
+        "--quit" => Action::Quit,
+        "--reload" => Action::Reload,
+        "--install" => Action::Install,
+        "--uninstall" => Action::Uninstall,
+        "--selftest" => Action::Selftest,
+        "--hooktest" => Action::HookTest,
         _ => {
             return Err(CliError {
                 arg: value.into_owned(),
@@ -84,10 +96,16 @@ pub fn usage() -> String {
     format!(
         "{BINARY_NAME} {VERSION} — переключатель раскладки Win+Space.\n\n\
          Использование:\n  \
-         {BINARY_NAME}              запустить в фоне\n  \
-         {BINARY_NAME} --version    показать версию\n  \
-         {BINARY_NAME} --help       показать справку\n  \
-         {BINARY_NAME} --dump-maps  выгрузить карты раскладок в лог"
+         {BINARY_NAME}               запустить в фоне\n  \
+         {BINARY_NAME} --version     показать версию\n  \
+         {BINARY_NAME} --help        показать справку\n  \
+         {BINARY_NAME} --quit        остановить работающий экземпляр\n  \
+         {BINARY_NAME} --reload      перечитать конфиг\n  \
+         {BINARY_NAME} --install     добавить в автозагрузку HKCU\\Run\n  \
+         {BINARY_NAME} --uninstall   убрать из автозагрузки\n  \
+         {BINARY_NAME} --dump-maps   выгрузить карты раскладок в лог\n  \
+         {BINARY_NAME} --selftest    проверить индикатор и раскладки без хука\n  \
+         {BINARY_NAME} --hooktest    интеграционный тест хука (требует фокус)"
     )
 }
 
@@ -189,6 +207,21 @@ mod tests {
     }
 
     #[test]
+    fn infrastructure_flags_are_recognized() {
+        let cases = [
+            ("--quit", Action::Quit),
+            ("--reload", Action::Reload),
+            ("--install", Action::Install),
+            ("--uninstall", Action::Uninstall),
+            ("--selftest", Action::Selftest),
+            ("--hooktest", Action::HookTest),
+        ];
+        for (flag, wanted) in cases {
+            assert_eq!(parse_args(["LangSwitcher.exe", flag]).unwrap(), wanted);
+        }
+    }
+
+    #[test]
     fn extra_argument_is_rejected() {
         let error = parse_args(["LangSwitcher.exe", "--version", "--help"]).unwrap_err();
         assert_eq!(error.arg(), "--help");
@@ -201,5 +234,9 @@ mod tests {
         assert!(text.contains(VERSION));
         assert!(text.contains("--version"));
         assert!(text.contains("--help"));
+        assert!(text.contains("--quit"));
+        assert!(text.contains("--reload"));
+        assert!(text.contains("--install"));
+        assert!(text.contains("--selftest"));
     }
 }

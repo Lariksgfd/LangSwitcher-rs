@@ -503,6 +503,24 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn real_maps_skip_numpad_range() {
+        let layouts = crate::core::layouts::collect_layouts();
+        let maps = [
+            layouts.en.map(build_layout_map_isolated),
+            layouts.ru.map(build_layout_map_isolated),
+            layouts.uk.map(build_layout_map_isolated),
+        ];
+        for map in maps.into_iter().flatten() {
+            assert!(
+                map.entries().all(|(vk, _, _)| !(0x60..=0x6F).contains(&vk)),
+                "numpad VK leaked into real {} map",
+                map.lang().label()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn real_layouts_match_reference_cases() {
         let layouts = crate::core::layouts::collect_layouts();
         let (Some(en_hkl), Some(ru_hkl)) = (layouts.en, layouts.ru) else {
