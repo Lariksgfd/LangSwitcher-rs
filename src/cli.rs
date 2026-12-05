@@ -16,6 +16,7 @@ pub enum Action {
     Run,
     Version,
     Help,
+    DumpMaps,
 }
 
 /// Неизвестный аргумент командной строки.
@@ -55,6 +56,7 @@ where
     let action = match value.to_ascii_lowercase().as_str() {
         "--version" | "-v" => Action::Version,
         "--help" | "-h" | "/?" => Action::Help,
+        "--dump-maps" => Action::DumpMaps,
         _ => {
             return Err(CliError {
                 arg: value.into_owned(),
@@ -81,9 +83,10 @@ pub fn usage() -> String {
     format!(
         "{BINARY_NAME} {VERSION} — переключатель раскладки Win+Space.\n\n\
          Использование:\n  \
-         {BINARY_NAME}             запустить в фоне\n  \
-         {BINARY_NAME} --version   показать версию\n  \
-         {BINARY_NAME} --help      показать справку"
+         {BINARY_NAME}              запустить в фоне\n  \
+         {BINARY_NAME} --version    показать версию\n  \
+         {BINARY_NAME} --help       показать справку\n  \
+         {BINARY_NAME} --dump-maps  выгрузить карты раскладок в лог"
     )
 }
 
@@ -157,6 +160,14 @@ mod tests {
         let error = parse_args(["LangSwitcher.exe", "--wat"]).unwrap_err();
         assert_eq!(error.arg(), "--wat");
         assert!(error.to_string().contains("--wat"));
+    }
+
+    #[test]
+    fn dump_maps_flag_is_recognized() {
+        assert_eq!(
+            parse_args(["LangSwitcher.exe", "--dump-maps"]).unwrap(),
+            Action::DumpMaps
+        );
     }
 
     #[test]

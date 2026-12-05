@@ -12,8 +12,8 @@
 - Этап 1: чистое ядро — раскладки, динамическая карта конвертации, конфиг TOML.
 - Этапы 2–5 (хук, индикатор, автозамена, приёмка) — впереди.
 
-Сейчас работает `--version` / `--help`; переключение раскладки подключается на
-Этапе 2.
+Сейчас работают `--version`, `--help` и диагностика `--dump-maps`; само
+переключение раскладки подключается на Этапе 2.
 
 ## Сборка
 
@@ -32,9 +32,12 @@ cargo build --release
 LangSwitcher              запустить в фоне
 LangSwitcher --version    показать версию
 LangSwitcher --help       показать справку
+LangSwitcher --dump-maps  выгрузить карты раскладок в лог (диагностика)
 ```
 
 Логи: `%LOCALAPPDATA%\LangSwitcher\logs\LangSwitcher.log`.
+Конфиг: `%APPDATA%\LangSwitcher\config.toml` — читается при запуске в фоне;
+отсутствующие поля берут значения по умолчанию, неизвестные игнорируются.
 
 ## Проверки
 
@@ -49,9 +52,15 @@ cargo build --release
 
 ```text
 src/
-  main.rs       — точка входа, message loop
+  main.rs       — точка входа, message loop, стартовая диагностика
   cli.rs        — аргументы и консольный вывод
   logging.rs    — файловый логгер
+  config.rs     — TOML-конфиг, дефолты и валидация
+  core/
+    lang.rs     — Lang, Hkl, lang_of
+    layouts.rs  — LayoutSet, collect_layouts, next_layout_for
+    convert.rs  — карты VK+Shift → char, convert_text
+    script.rs   — латиница/кириллица, выбор RU/UK
 docs/plans/     — план переписывания
 assets/         — ресурсы (click.wav)
 ```
