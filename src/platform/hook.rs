@@ -14,7 +14,8 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    SendInput, VIRTUAL_KEY, VK_LSHIFT, VK_LWIN, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
+    SendInput, VIRTUAL_KEY, VK_LSHIFT, VK_LWIN, VK_PAUSE, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT,
+    VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostMessageW,
@@ -24,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::core::lang::Hkl;
 use crate::core::layouts::{LayoutSet, next_layout_for};
-use crate::platform::controller::{WM_APP_HIDE, WM_APP_SWITCH};
+use crate::platform::controller::{WM_APP_CORRECT, WM_APP_HIDE, WM_APP_SWITCH};
 use crate::platform::layout_apply::foreground_layout;
 
 const DUMMY_VK: u16 = 0xE8;
@@ -162,6 +163,13 @@ unsafe extern "system" fn low_level_proc(code: i32, wparam: WPARAM, lparam: LPAR
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
 
+        if let Some(words) = corrector_words(vk) {
+            if down {
+                post(WM_APP_CORRECT, words);
+            }
+            return LRESULT(1);
+        }
+
         if vk == u32::from(VK_SPACE.0) {
             if down && handle_space_down() {
                 return LRESULT(1);
@@ -250,6 +258,16 @@ fn is_shift_key(vk: u32) -> bool {
     vk == u32::from(VK_SHIFT.0) || vk == u32::from(VK_LSHIFT.0) || vk == u32::from(VK_RSHIFT.0)
 }
 
+fn corrector_words(vk: u32) -> Option<usize> {
+    if vk == u32::from(VK_PAUSE.0) {
+        Some(1)
+    } else if vk == u32::from(VK_SCROLL.0) {
+        Some(10)
+    } else {
+        None
+    }
+}
+
 fn physical_win_down() -> bool {
     physical_key_down(VK_LWIN) || physical_key_down(VK_RWIN)
 }
@@ -313,6 +331,13 @@ mod tests {
         assert!(is_shift_key(u32::from(VK_LSHIFT.0)));
         assert!(is_shift_key(u32::from(VK_RSHIFT.0)));
         assert!(!is_shift_key(u32::from(VK_LWIN.0)));
+    }
+
+    #[test]
+    fn corrector_hotkeys_map_to_word_counts() {
+        assert_eq!(corrector_words(u32::from(VK_PAUSE.0)), Some(1));
+        assert_eq!(corrector_words(u32::from(VK_SCROLL.0)), Some(10));
+        assert_eq!(corrector_words(u32::from(VK_SPACE.0)), None);
     }
 
     #[test]

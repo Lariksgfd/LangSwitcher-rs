@@ -4,6 +4,7 @@ mod app;
 mod cli;
 mod config;
 mod core;
+mod correcttest;
 mod hooktest;
 mod logging;
 mod platform;
@@ -111,6 +112,16 @@ fn main() {
                 "hooktest passive PASS"
             } else {
                 "hooktest passive FAIL"
+            });
+            code
+        }
+        cli::Action::CorrectTest => {
+            enable_dpi_awareness();
+            let code = correcttest::run();
+            cli::print_line(if code == 0 {
+                "correcttest PASS"
+            } else {
+                "correcttest FAIL"
             });
             code
         }

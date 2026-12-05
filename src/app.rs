@@ -3,6 +3,9 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -12,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::Config;
+use crate::core::corrector::{self, CorrectionRequest, CorrectorTimings};
 use crate::core::lang::{Hkl, lang_of};
 use crate::core::layouts::collect_layouts;
 use crate::core::script::{CyrillicDefault, choose_cyrillic_layout};
@@ -85,6 +89,7 @@ fn run_inner(config_path: &Path) -> Result<(), AppError> {
         hook: Some(hook),
         original_foreground,
         original_layout,
+        corrector_running: Arc::new(AtomicBool::new(false)),
         _gdiplus: gdiplus,
     });
 
@@ -103,6 +108,7 @@ struct App {
     hook: Option<Hook>,
     original_foreground: HWND,
     original_layout: Hkl,
+    corrector_running: Arc<AtomicBool>,
     /// Держит GDI+ живым дольше индикатора (поле объявлено последним).
     _gdiplus: GdiPlus,
 }
@@ -138,6 +144,61 @@ impl App {
         self.indicator.show(target);
         if self.config.indicator.sound {
             sound::play_click();
+        }
+    }
+
+    fn start_correction(&mut self, words: usize) {
+        if !self.config.corrector.enabled {
+            log::info!("corrector: disabled in config");
+            return;
+        }
+        if self
+            .corrector_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            log::warn!("corrector: already running");
+            return;
+        }
+
+        let Some((focus, thread_id)) = corrector::capture_focus() else {
+            self.corrector_running.store(false, Ordering::Release);
+            log::warn!("corrector: no foreground focus");
+            return;
+        };
+
+        let current = layout_apply::layout_of_window(HWND(focus.foreground() as *mut c_void));
+        let request = CorrectionRequest {
+            words: words.clamp(1, 50),
+            focus,
+            thread_id,
+            current,
+            layouts: collect_layouts(),
+            default_cyrillic: self.config.corrector.default_cyrillic.into(),
+            timings: CorrectorTimings::from(&self.config.corrector),
+        };
+        let running = Arc::clone(&self.corrector_running);
+
+        let spawned = thread::Builder::new()
+            .name("corrector".to_string())
+            .spawn(move || {
+                struct RunningGuard(Arc<AtomicBool>);
+                impl Drop for RunningGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+
+                let _guard = RunningGuard(running);
+                match corrector::run(request) {
+                    Ok(()) => log::info!("corrector: ok"),
+                    Err(error) => log::warn!("corrector: {error}"),
+                }
+            });
+
+        if let Err(error) = spawned {
+            self.corrector_running.store(false, Ordering::Release);
+            log::warn!("corrector: worker spawn failed: {error}");
         }
     }
 
@@ -221,6 +282,7 @@ fn handle_command(context: *mut c_void, command: Command) {
     match command {
         Command::Switch(target) => app.switch_to(target),
         Command::Hide => app.indicator.hide(),
+        Command::Correct { words } => app.start_correction(words),
         Command::ReloadConfig => app.reload_config(),
         Command::Quit => app.quit(),
     }

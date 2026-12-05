@@ -109,6 +109,12 @@ impl Config {
             .corrector
             .words_long
             .clamp(self.corrector.words_short, 200);
+        self.corrector.selection_retries = self.corrector.selection_retries.min(10);
+        self.corrector.poll_attempts = self.corrector.poll_attempts.clamp(1, 100);
+        self.corrector.poll_ms = self.corrector.poll_ms.clamp(5, 200);
+        self.corrector.selection_delay_ms = self.corrector.selection_delay_ms.clamp(5, 500);
+        self.corrector.key_delay_ms = self.corrector.key_delay_ms.clamp(0, 200);
+        self.corrector.paste_delay_ms = self.corrector.paste_delay_ms.clamp(50, 2000);
         self.logging.max_files = self.logging.max_files.clamp(1, 100);
 
         self.excluded_processes
@@ -193,6 +199,12 @@ pub struct CorrectorConfig {
     pub default_cyrillic: CyrillicLayout,
     pub words_short: usize,
     pub words_long: usize,
+    pub selection_retries: u32,
+    pub poll_attempts: u32,
+    pub poll_ms: u64,
+    pub selection_delay_ms: u64,
+    pub key_delay_ms: u64,
+    pub paste_delay_ms: u64,
 }
 
 impl Default for CorrectorConfig {
@@ -202,6 +214,12 @@ impl Default for CorrectorConfig {
             default_cyrillic: CyrillicLayout::Ru,
             words_short: 1,
             words_long: 10,
+            selection_retries: 3,
+            poll_attempts: 15,
+            poll_ms: 20,
+            selection_delay_ms: 40,
+            key_delay_ms: 10,
+            paste_delay_ms: 250,
         }
     }
 }
@@ -305,6 +323,12 @@ mod tests {
         assert_eq!(config.corrector.default_cyrillic, CyrillicLayout::Ru);
         assert_eq!(config.corrector.words_short, 1);
         assert_eq!(config.corrector.words_long, 10);
+        assert_eq!(config.corrector.selection_retries, 3);
+        assert_eq!(config.corrector.poll_attempts, 15);
+        assert_eq!(config.corrector.poll_ms, 20);
+        assert_eq!(config.corrector.selection_delay_ms, 40);
+        assert_eq!(config.corrector.key_delay_ms, 10);
+        assert_eq!(config.corrector.paste_delay_ms, 250);
         assert_eq!(config.logging.max_files, 5);
     }
 
@@ -388,6 +412,12 @@ mod tests {
         config.indicator.hide_delay_ms = 99_999;
         config.corrector.words_short = 0;
         config.corrector.words_long = 999_999;
+        config.corrector.selection_retries = 999;
+        config.corrector.poll_attempts = 0;
+        config.corrector.poll_ms = 0;
+        config.corrector.selection_delay_ms = 0;
+        config.corrector.key_delay_ms = 999;
+        config.corrector.paste_delay_ms = 0;
         config.logging.max_files = 0;
 
         config.validate();
@@ -397,6 +427,12 @@ mod tests {
         assert_eq!(config.indicator.hide_delay_ms, 5000);
         assert_eq!(config.corrector.words_short, 1);
         assert_eq!(config.corrector.words_long, 200);
+        assert_eq!(config.corrector.selection_retries, 10);
+        assert_eq!(config.corrector.poll_attempts, 1);
+        assert_eq!(config.corrector.poll_ms, 5);
+        assert_eq!(config.corrector.selection_delay_ms, 5);
+        assert_eq!(config.corrector.key_delay_ms, 200);
+        assert_eq!(config.corrector.paste_delay_ms, 50);
         assert_eq!(config.logging.max_files, 1);
     }
 

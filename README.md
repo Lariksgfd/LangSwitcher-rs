@@ -12,8 +12,9 @@
 - Этап 1: чистое ядро — раскладки, динамическая карта конвертации, конфиг TOML.
 - Этап 2: `WH_KEYBOARD_LL`, применение раскладки, индикатор (GDI+, DWM,
   DPI, тема/акцент), звук, синглтон, автозагрузка, `--selftest`/`--hooktest`.
-- Этап 3 (автозамена `Pause`/`ScrollLock`) — впереди; сейчас эти клавиши
-  не перехватываются.
+- Этап 3: автозамена `Pause`/`ScrollLock`, worker, snapshot/restore буфера,
+  `--correcttest`.
+- Этапы 4–5 (доводка и релиз) — впереди.
 
 ## Сборка
 
@@ -40,12 +41,15 @@ LangSwitcher --dump-maps   выгрузить карты раскладок в �
 LangSwitcher --selftest    проверить индикатор и раскладки без хука
 LangSwitcher --hooktest    полный интеграционный тест хука (видимое окно)
 LangSwitcher --hooktest --passive  тихий тест без окна, фокуса и смены раскладки
+LangSwitcher --correcttest тест автозамены с edit-контролом и буфером
 ```
 
 `--selftest` создаёт видимое тестовое окно и меняет раскладку только своему
 потоку, затем восстанавливает исходную. `--hooktest` реально шлёт
 `SendInput`-комбинации и требует остановленного старого `LangSwitcher.exe`;
-запускать его вручную при готовности, а не в фоне.
+запускать его вручную при готовности, а не в фоне. `--correcttest` тоже
+инвазивный: создаёт edit-окно, меняет фокус/раскладку и временно подменяет
+буфер, затем восстанавливает исходный.
 
 Логи: `%LOCALAPPDATA%\LangSwitcher\logs\LangSwitcher.log`.
 Конфиг: `%APPDATA%\LangSwitcher\config.toml` — читается при запуске и по
@@ -78,6 +82,18 @@ LangSwitcher --hooktest --passive  тихий тест без окна, фоку
   памяти, временные файлы не создаются.
 - Второй экземпляр находит первый по скрытому окну-контроллеру и шлёт ему
   `--reload`; `--quit`/`--reload` работают через то же окно.
+- `Pause` — автозамена 1 слова, `ScrollLock` — 10 слов. Обе клавиши глотаются,
+  работа идёт в отдельном worker-потоке, UI/хук не блокируются.
+- Автозамена сохраняет foreground/focus, отменяется при смене фокуса, выделяет
+  слова `Ctrl+Shift+Left`, копирует `Ctrl+Insert`, конвертирует динамическими
+  картами и вставляет `Shift+Insert`.
+- Перед копированием снимается снимок буфера: текст, CF_DIB/CF_BITMAP,
+  CF_HDROP, CF_ENHMETAFILE и custom HGLOBAL. Если часть форматов снять не
+  удалось — text-only + warning. Если снимок вообще не удался, буфер не
+  затирается.
+- Буфер восстанавливается только если `GetClipboardSequenceNumber` не
+  изменился после нашей вставки; иначе новое содержимое пользователя
+  сохраняется.
 - Синглтон — `Local\LangSwitcher.SingleInstance`, автозагрузка — значение
   `LangSwitcher` в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
   `--install`/`--uninstall` меняют реестр только по явной команде.
@@ -117,7 +133,12 @@ LangSwitcher --hooktest --passive  тихий тест без окна, фоку
   в foreground-окно; античиты/UIPI могут их блокировать, и тогда тест честно
   упадёт. Фокус он не меняет.
 - На Windows 10 нет DWM rounded corners — окно будет прямоугольным.
-- Автозамена `Pause`/`ScrollLock` появится на Этапе 3.
+- CF_PALETTE и owner-display форматы не снимаются отдельно; при неполном
+  снимке остаётся text-only. CF_DIB обычно несёт палитру сам.
+- Автозамена не запускается, если исходная/целевая раскладка не установлена;
+  текст в этом случае не меняется.
+- `--correcttest` и `--hooktest` инвазивные: не запускать во время игры/работы,
+  если это не оговорено отдельно.
 - В release-профиле `panic = "abort"`: если worker `--hooktest` паникует,
   процесс завершится аварийно, watchdog не перехватит. Worker не содержит
   паникующих путей; watchdog закрывает зависания, а не abort.
@@ -133,7 +154,8 @@ cargo build --release
 ```
 
 `--hooktest` и `--hooktest --passive` запускать отдельно, при остановленном
-старом экземпляре; passive можно запускать при игре в фокусе.
+старом экземпляре; passive можно запускать при игре в фокусе. `--correcttest`
+запускать отдельно, когда можно временно отдать фокус и буфер.
 
 ## Структура
 
@@ -146,15 +168,19 @@ src/
   config.rs            — TOML-конфиг, дефолты и валидация
   selftest.rs          — безопасная проверка без хука
   hooktest.rs          — интеграционный тест хука с watchdog 90 с
+  correcttest.rs       — тест автозамены с edit-контролом и буфером
   core/
     lang.rs            — Lang, Hkl, lang_of
     layouts.rs         — LayoutSet, collect_layouts, next_layout_for
     convert.rs         — карты VK+Shift → char, convert_text
     script.rs          — латиница/кириллица, выбор RU/UA
+    corrector.rs       — направление, focus/sequence guards, worker автозамены
   platform/
     hook.rs            — WH_KEYBOARD_LL, атомарное состояние, swallow
     layout_apply.rs    — PostMessage + проверка + fallback
     controller.rs      — скрытое окно команд WM_APP
+    clipboard.rs       — snapshot/restore всех форматов, sequence guard
+    input.rs           — SendInput-хелперы для выделения/копирования/вставки
     indicator/         — окно, GDI+ рендер, тема, DPI
     monitors.rs        — выбор монитора и масштаб
     sound.rs           — встроенный click.wav

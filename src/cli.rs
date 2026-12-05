@@ -25,6 +25,7 @@ pub enum Action {
     Selftest,
     HookTest,
     HookTestPassive,
+    CorrectTest,
 }
 
 /// Неизвестный аргумент командной строки.
@@ -83,6 +84,7 @@ where
                 }
             }
         },
+        "--correcttest" => Action::CorrectTest,
         _ => {
             return Err(CliError {
                 arg: value.into_owned(),
@@ -119,7 +121,8 @@ pub fn usage() -> String {
          {BINARY_NAME} --dump-maps   выгрузить карты раскладок в лог\n  \
          {BINARY_NAME} --selftest    проверить индикатор и раскладки без хука\n  \
          {BINARY_NAME} --hooktest    интеграционный тест хука (видимое окно)\n  \
-         {BINARY_NAME} --hooktest --passive  тихий тест без окна, фокуса и смены раскладки"
+         {BINARY_NAME} --hooktest --passive  тихий тест без окна, фокуса и смены раскладки\n  \
+         {BINARY_NAME} --correcttest тест автозамены с edit-контролом и буфером"
     )
 }
 
@@ -229,6 +232,7 @@ mod tests {
             ("--uninstall", Action::Uninstall),
             ("--selftest", Action::Selftest),
             ("--hooktest", Action::HookTest),
+            ("--correcttest", Action::CorrectTest),
         ];
         for (flag, wanted) in cases {
             assert_eq!(parse_args(["LangSwitcher.exe", flag]).unwrap(), wanted);
@@ -279,5 +283,6 @@ mod tests {
         assert!(text.contains("--selftest"));
         assert!(text.contains("--hooktest"));
         assert!(text.contains("--passive"));
+        assert!(text.contains("--correcttest"));
     }
 }

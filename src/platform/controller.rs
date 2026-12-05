@@ -27,6 +27,7 @@ pub const CONTROLLER_TITLE: PCWSTR = w!("LangSwitcherRust");
 
 pub const WM_APP_SWITCH: u32 = WM_APP + 1;
 pub const WM_APP_HIDE: u32 = WM_APP + 2;
+pub const WM_APP_CORRECT: u32 = WM_APP + 4;
 pub const WM_APP_RELOAD: u32 = WM_APP + 5;
 pub const WM_APP_QUIT: u32 = WM_APP + 6;
 
@@ -35,6 +36,7 @@ pub const WM_APP_QUIT: u32 = WM_APP + 6;
 pub enum Command {
     Switch(Hkl),
     Hide,
+    Correct { words: usize },
     ReloadConfig,
     Quit,
 }
@@ -150,6 +152,7 @@ unsafe extern "system" fn controller_proc(
         let command = match message {
             WM_APP_SWITCH => Some(Command::Switch(Hkl::new(wparam.0 as isize))),
             WM_APP_HIDE => Some(Command::Hide),
+            WM_APP_CORRECT => Some(Command::Correct { words: wparam.0 }),
             WM_APP_RELOAD => Some(Command::ReloadConfig),
             WM_APP_QUIT => Some(Command::Quit),
             _ => None,
@@ -170,7 +173,13 @@ mod tests {
 
     #[test]
     fn command_constants_do_not_overlap() {
-        let messages = [WM_APP_SWITCH, WM_APP_HIDE, WM_APP_RELOAD, WM_APP_QUIT];
+        let messages = [
+            WM_APP_SWITCH,
+            WM_APP_HIDE,
+            WM_APP_CORRECT,
+            WM_APP_RELOAD,
+            WM_APP_QUIT,
+        ];
         for (index, left) in messages.iter().enumerate() {
             for right in &messages[index + 1..] {
                 assert_ne!(left, right);
