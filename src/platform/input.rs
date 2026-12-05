@@ -29,15 +29,35 @@ pub fn paste() -> bool {
 }
 
 fn send(inputs: &[INPUT]) -> bool {
+    send_with(
+        inputs,
+        |inputs| unsafe { SendInput(inputs, size_of::<INPUT>() as i32) },
+        cleanup_modifiers,
+    )
+}
+
+fn send_with<S, C>(inputs: &[INPUT], mut send_input: S, cleanup: C) -> bool
+where
+    S: FnMut(&[INPUT]) -> u32,
+    C: FnOnce(),
+{
     if inputs.is_empty() {
         return true;
     }
-    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    let sent = send_input(inputs);
     if sent != inputs.len() as u32 {
         log::warn!("input: SendInput {sent}/{} (возможно UIPI)", inputs.len());
+        cleanup();
         return false;
     }
     true
+}
+
+fn cleanup_modifiers() {
+    let inputs = build_release_modifiers();
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
 }
 
 fn key(vk: VIRTUAL_KEY, up: bool, extended: bool) -> INPUT {
@@ -66,12 +86,12 @@ fn build_release_modifiers() -> [INPUT; 8] {
     [
         key(VK_LWIN, true, true),
         key(VK_RWIN, true, true),
-        key(VK_LMENU, true, true),
+        key(VK_LMENU, true, false),
         key(VK_RMENU, true, true),
         key(VK_LCONTROL, true, false),
         key(VK_RCONTROL, true, true),
         key(VK_LSHIFT, true, false),
-        key(VK_RSHIFT, true, false),
+        key(VK_RSHIFT, true, true),
     ]
 }
 
@@ -138,6 +158,49 @@ mod tests {
         ] {
             assert!(keys.iter().any(|(vk, _, _)| *vk == wanted));
         }
+    }
+
+    #[test]
+    fn release_extended_bits_follow_api() {
+        let expected = [
+            (VK_LWIN, true),
+            (VK_RWIN, true),
+            (VK_LMENU, false),
+            (VK_RMENU, true),
+            (VK_LCONTROL, false),
+            (VK_RCONTROL, true),
+            (VK_LSHIFT, false),
+            (VK_RSHIFT, true),
+        ];
+        let actual: Vec<_> = build_release_modifiers()
+            .iter()
+            .map(|input| {
+                let (vk, _, extended) = fields(input);
+                (vk, extended)
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn partial_send_calls_cleanup() {
+        let inputs = [
+            key(VK_LCONTROL, false, false),
+            key(VK_LCONTROL, true, false),
+        ];
+        let mut cleanup = 0;
+        let ok = send_with(&inputs, |_| 1, || cleanup += 1);
+        assert!(!ok);
+        assert_eq!(cleanup, 1);
+    }
+
+    #[test]
+    fn successful_send_does_not_cleanup() {
+        let inputs = [key(VK_LCONTROL, false, false)];
+        let mut cleanup = 0;
+        let ok = send_with(&inputs, |_| 1, || cleanup += 1);
+        assert!(ok);
+        assert_eq!(cleanup, 0);
     }
 
     #[test]

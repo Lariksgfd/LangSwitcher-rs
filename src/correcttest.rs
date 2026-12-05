@@ -1,5 +1,7 @@
 //! `--correcttest`: edit-контрол, реальный corrector worker и проверка буфера.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,6 +37,18 @@ struct Scenario {
     text: &'static str,
     expected: &'static str,
     words: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScenarioResult {
+    Pass,
+    Fail,
+    Hung,
+}
+
+enum WaitOutcome {
+    Finished(Option<Result<(), CorrectError>>),
+    Hung,
 }
 
 /// `0` — PASS, `1` — FAIL. Тест инвазивный: меняет фокус и буфер.
@@ -98,18 +112,36 @@ pub fn run() -> i32 {
     ];
 
     let mut fails = 0u32;
+    let mut aborted = false;
     for scenario in &scenarios {
-        if !run_scenario(&window, scenario, &dib, timings) {
-            fails += 1;
+        match run_scenario(&window, scenario, &dib, timings) {
+            ScenarioResult::Pass => {}
+            ScenarioResult::Fail => fails += 1,
+            ScenarioResult::Hung => {
+                fails += 1;
+                aborted = true;
+                break;
+            }
         }
     }
 
-    if !run_focus_cancel(&window, &dib, timings) {
-        fails += 1;
+    if !aborted {
+        match run_focus_cancel(&window, &dib, timings) {
+            ScenarioResult::Pass => {}
+            ScenarioResult::Fail => fails += 1,
+            ScenarioResult::Hung => {
+                fails += 1;
+                aborted = true;
+            }
+        }
     }
 
     window.destroy();
-    if !clipboard::restore(original) {
+    if aborted {
+        log::error!(
+            "correcttest: corrector worker не завершился; исходный буфер не восстанавливаю"
+        );
+    } else if !clipboard::restore(original) {
         log::warn!("correcttest: исходный буфер восстановлен не полностью");
         fails += 1;
     }
@@ -126,11 +158,11 @@ fn run_scenario(
     scenario: &Scenario,
     dib: &[u8],
     timings: CorrectorTimings,
-) -> bool {
+) -> ScenarioResult {
     window.focus_edit();
     if !window.set_layout(scenario.layout) {
         log::error!("correcttest {}: layout apply failed", scenario.name);
-        return false;
+        return ScenarioResult::Fail;
     }
     window.set_text(scenario.text);
     window.caret_end();
@@ -138,12 +170,12 @@ fn run_scenario(
 
     if !clipboard::replace_with_text_and_dib(CLIP_MARKER, dib) {
         log::error!("correcttest {}: clipboard seed failed", scenario.name);
-        return false;
+        return ScenarioResult::Fail;
     }
 
     let Some((focus, thread_id)) = corrector::capture_focus() else {
         log::error!("correcttest {}: focus capture failed", scenario.name);
-        return false;
+        return ScenarioResult::Fail;
     };
     let request = CorrectionRequest {
         words: scenario.words,
@@ -155,8 +187,22 @@ fn run_scenario(
         timings,
     };
 
-    let worker = thread::spawn(move || corrector::run(request));
-    let result = wait_worker(worker, Duration::from_secs(20));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let worker = thread::spawn(move || corrector::run_cancellable(request, worker_cancel));
+    let outcome = wait_worker(
+        worker,
+        cancel,
+        Duration::from_secs(20),
+        Duration::from_secs(2),
+    );
+    let result = match outcome {
+        WaitOutcome::Hung => {
+            log::error!("correcttest {}: worker hung", scenario.name);
+            return ScenarioResult::Hung;
+        }
+        WaitOutcome::Finished(result) => result,
+    };
     if let Some(Err(error)) = &result {
         log::warn!("correcttest {}: corrector: {error}", scenario.name);
     }
@@ -179,14 +225,18 @@ fn run_scenario(
         clipboard_text_ok,
         clipboard_formats_ok
     );
-    pass
+    if pass {
+        ScenarioResult::Pass
+    } else {
+        ScenarioResult::Fail
+    }
 }
 
-fn run_focus_cancel(window: &TestWindow, dib: &[u8], timings: CorrectorTimings) -> bool {
+fn run_focus_cancel(window: &TestWindow, dib: &[u8], timings: CorrectorTimings) -> ScenarioResult {
     window.focus_edit();
     if !window.set_layout(EN) {
         log::error!("correcttest focus-cancel: layout apply failed");
-        return false;
+        return ScenarioResult::Fail;
     }
     window.set_text("ghbdtn");
     window.caret_end();
@@ -194,12 +244,12 @@ fn run_focus_cancel(window: &TestWindow, dib: &[u8], timings: CorrectorTimings) 
 
     if !clipboard::replace_with_text_and_dib(CLIP_MARKER, dib) {
         log::error!("correcttest focus-cancel: clipboard seed failed");
-        return false;
+        return ScenarioResult::Fail;
     }
 
     let Some((focus, thread_id)) = corrector::capture_focus() else {
         log::error!("correcttest focus-cancel: focus capture failed");
-        return false;
+        return ScenarioResult::Fail;
     };
     let request = CorrectionRequest {
         words: 1,
@@ -212,8 +262,23 @@ fn run_focus_cancel(window: &TestWindow, dib: &[u8], timings: CorrectorTimings) 
     };
 
     window.focus_parent();
-    let worker = thread::spawn(move || corrector::run(request));
-    let result = wait_worker(worker, Duration::from_secs(10));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let worker = thread::spawn(move || corrector::run_cancellable(request, worker_cancel));
+    let outcome = wait_worker(
+        worker,
+        cancel,
+        Duration::from_secs(10),
+        Duration::from_secs(2),
+    );
+    let result = match outcome {
+        WaitOutcome::Hung => {
+            log::error!("correcttest focus-cancel: worker hung");
+            window.focus_edit();
+            return ScenarioResult::Hung;
+        }
+        WaitOutcome::Finished(result) => result,
+    };
 
     let cancelled = matches!(result, Some(Err(CorrectError::FocusChanged)));
     let text_ok = window.text() == "ghbdtn";
@@ -229,24 +294,42 @@ fn run_focus_cancel(window: &TestWindow, dib: &[u8], timings: CorrectorTimings) 
         clipboard_ok
     );
     window.focus_edit();
-    pass
+    if pass {
+        ScenarioResult::Pass
+    } else {
+        ScenarioResult::Fail
+    }
 }
 
 fn wait_worker(
     handle: thread::JoinHandle<Result<(), CorrectError>>,
+    cancel: Arc<AtomicBool>,
     timeout: Duration,
-) -> Option<Result<(), CorrectError>> {
+    hard_timeout: Duration,
+) -> WaitOutcome {
     let deadline = Instant::now() + timeout;
     while !handle.is_finished() {
         pump_messages();
         if Instant::now() >= deadline {
-            log::error!("correcttest: corrector worker timeout");
-            return None;
+            log::warn!("correcttest: corrector worker timeout; cancel");
+            cancel.store(true, Ordering::Release);
+            let hard_deadline = Instant::now() + hard_timeout;
+            while !handle.is_finished() {
+                pump_messages();
+                if Instant::now() >= hard_deadline {
+                    log::error!("correcttest: worker hung; не восстанавливаю буфер вслепую");
+                    // Не detach: не дропаем JoinHandle, процесс завершится ОС.
+                    std::mem::forget(handle);
+                    return WaitOutcome::Hung;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            break;
         }
         thread::sleep(Duration::from_millis(10));
     }
     pump_messages();
-    handle.join().ok()
+    WaitOutcome::Finished(handle.join().ok())
 }
 
 struct TestWindow {
@@ -413,4 +496,41 @@ fn test_dib() -> Vec<u8> {
     data[20..24].copy_from_slice(&(image_size as u32).to_le_bytes());
     data[40..].fill(0x7F);
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_timeout_hard_limit_does_not_join_live_worker() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = Arc::clone(&finished);
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            worker_finished.store(true, Ordering::Release);
+            Err(CorrectError::Cancelled)
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let started = Instant::now();
+        let outcome = wait_worker(
+            worker,
+            cancel,
+            Duration::from_millis(10),
+            Duration::from_millis(30),
+        );
+        let elapsed = started.elapsed();
+        assert!(matches!(outcome, WaitOutcome::Hung));
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "wait_worker не должен ждать зависший поток: {elapsed:?}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !finished.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(finished.load(Ordering::Acquire));
+    }
 }

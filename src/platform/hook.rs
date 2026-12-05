@@ -41,6 +41,8 @@ static SPACE_HELD: AtomicBool = AtomicBool::new(false);
 static HIGHLIGHT: AtomicIsize = AtomicIsize::new(0);
 static TEST_MODE: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(true);
+static CORRECTOR_ENABLED: AtomicBool = AtomicBool::new(true);
+static CORRECTOR_HELD: AtomicBool = AtomicBool::new(false);
 
 /// Ошибка установки хука.
 #[derive(Debug, Error)]
@@ -117,6 +119,14 @@ pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Release);
 }
 
+/// Включает/выключает перехват Pause/ScrollLock по конфигу corrector.enabled.
+pub fn set_corrector_enabled(enabled: bool) {
+    CORRECTOR_ENABLED.store(enabled, Ordering::Release);
+    if !enabled {
+        CORRECTOR_HELD.store(false, Ordering::Release);
+    }
+}
+
 /// `true`, пока физически зажат Win. Нужно индикатору для страховочного таймера.
 pub fn win_down() -> bool {
     WIN_DOWN.load(Ordering::Acquire)
@@ -127,6 +137,7 @@ fn reset_state() {
     SHIFT_DOWN.store(false, Ordering::Release);
     SPACE_HELD.store(false, Ordering::Release);
     HIGHLIGHT.store(0, Ordering::Release);
+    CORRECTOR_HELD.store(false, Ordering::Release);
 }
 
 unsafe extern "system" fn low_level_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -163,11 +174,21 @@ unsafe extern "system" fn low_level_proc(code: i32, wparam: WPARAM, lparam: LPAR
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
 
-        if let Some(words) = corrector_words(vk) {
-            if down {
-                post(WM_APP_CORRECT, words);
-            }
-            return LRESULT(1);
+        if let Some(action) = corrector_action(
+            vk,
+            down,
+            up,
+            CORRECTOR_ENABLED.load(Ordering::Relaxed),
+            &CORRECTOR_HELD,
+        ) {
+            return match action {
+                CorrectorAction::Pass => unsafe { CallNextHookEx(None, code, wparam, lparam) },
+                CorrectorAction::Swallow => LRESULT(1),
+                CorrectorAction::Post(words) => {
+                    post(WM_APP_CORRECT, words);
+                    LRESULT(1)
+                }
+            };
         }
 
         if vk == u32::from(VK_SPACE.0) {
@@ -268,6 +289,38 @@ fn corrector_words(vk: u32) -> Option<usize> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CorrectorAction {
+    Pass,
+    Swallow,
+    Post(usize),
+}
+
+fn corrector_action(
+    vk: u32,
+    down: bool,
+    up: bool,
+    enabled: bool,
+    held: &AtomicBool,
+) -> Option<CorrectorAction> {
+    let words = corrector_words(vk)?;
+    if !enabled {
+        return Some(CorrectorAction::Pass);
+    }
+    if down {
+        if held.swap(true, Ordering::AcqRel) {
+            Some(CorrectorAction::Swallow)
+        } else {
+            Some(CorrectorAction::Post(words))
+        }
+    } else if up {
+        held.store(false, Ordering::Release);
+        Some(CorrectorAction::Swallow)
+    } else {
+        Some(CorrectorAction::Swallow)
+    }
+}
+
 fn physical_win_down() -> bool {
     physical_key_down(VK_LWIN) || physical_key_down(VK_RWIN)
 }
@@ -338,6 +391,38 @@ mod tests {
         assert_eq!(corrector_words(u32::from(VK_PAUSE.0)), Some(1));
         assert_eq!(corrector_words(u32::from(VK_SCROLL.0)), Some(10));
         assert_eq!(corrector_words(u32::from(VK_SPACE.0)), None);
+    }
+
+    #[test]
+    fn corrector_action_debounces_and_respects_enabled() {
+        let held = AtomicBool::new(false);
+        assert_eq!(
+            corrector_action(u32::from(VK_PAUSE.0), true, false, false, &held),
+            Some(CorrectorAction::Pass)
+        );
+        assert!(!held.load(Ordering::Acquire));
+
+        assert_eq!(
+            corrector_action(u32::from(VK_PAUSE.0), true, false, true, &held),
+            Some(CorrectorAction::Post(1))
+        );
+        assert!(held.load(Ordering::Acquire));
+
+        assert_eq!(
+            corrector_action(u32::from(VK_PAUSE.0), true, false, true, &held),
+            Some(CorrectorAction::Swallow)
+        );
+        assert_eq!(
+            corrector_action(u32::from(VK_PAUSE.0), false, true, true, &held),
+            Some(CorrectorAction::Swallow)
+        );
+        assert!(!held.load(Ordering::Acquire));
+
+        assert_eq!(
+            corrector_action(u32::from(VK_SCROLL.0), true, false, true, &held),
+            Some(CorrectorAction::Post(10))
+        );
+        held.store(false, Ordering::Release);
     }
 
     #[test]

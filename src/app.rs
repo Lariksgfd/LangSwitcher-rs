@@ -3,9 +3,6 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -15,7 +12,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::Config;
-use crate::core::corrector::{self, CorrectionRequest, CorrectorTimings};
+use crate::core::corrector::{
+    self, CorrectError, CorrectionRequest, CorrectorTimings, WorkerControl,
+};
 use crate::core::lang::{Hkl, lang_of};
 use crate::core::layouts::collect_layouts;
 use crate::core::script::{CyrillicDefault, choose_cyrillic_layout};
@@ -56,6 +55,7 @@ fn run_inner(config_path: &Path) -> Result<(), AppError> {
     let layouts = collect_layouts();
     hook::set_layouts(&layouts);
     hook::set_enabled(config.enabled);
+    hook::set_corrector_enabled(config.corrector.enabled);
     let hook = Hook::install(controller.hwnd(), false)?;
 
     let original_foreground = unsafe { GetForegroundWindow() };
@@ -89,7 +89,7 @@ fn run_inner(config_path: &Path) -> Result<(), AppError> {
         hook: Some(hook),
         original_foreground,
         original_layout,
-        corrector_running: Arc::new(AtomicBool::new(false)),
+        corrector: WorkerControl::new(),
         _gdiplus: gdiplus,
     });
 
@@ -108,7 +108,7 @@ struct App {
     hook: Option<Hook>,
     original_foreground: HWND,
     original_layout: Hkl,
-    corrector_running: Arc<AtomicBool>,
+    corrector: WorkerControl,
     /// Держит GDI+ живым дольше индикатора (поле объявлено последним).
     _gdiplus: GdiPlus,
 }
@@ -152,17 +152,12 @@ impl App {
             log::info!("corrector: disabled in config");
             return;
         }
-        if self
-            .corrector_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        if self.corrector.is_running() {
             log::warn!("corrector: already running");
             return;
         }
 
         let Some((focus, thread_id)) = corrector::capture_focus() else {
-            self.corrector_running.store(false, Ordering::Release);
             log::warn!("corrector: no foreground focus");
             return;
         };
@@ -177,28 +172,15 @@ impl App {
             default_cyrillic: self.config.corrector.default_cyrillic.into(),
             timings: CorrectorTimings::from(&self.config.corrector),
         };
-        let running = Arc::clone(&self.corrector_running);
 
-        let spawned = thread::Builder::new()
-            .name("corrector".to_string())
-            .spawn(move || {
-                struct RunningGuard(Arc<AtomicBool>);
-                impl Drop for RunningGuard {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
-                    }
-                }
-
-                let _guard = RunningGuard(running);
-                match corrector::run(request) {
-                    Ok(()) => log::info!("corrector: ok"),
-                    Err(error) => log::warn!("corrector: {error}"),
-                }
-            });
-
-        if let Err(error) = spawned {
-            self.corrector_running.store(false, Ordering::Release);
-            log::warn!("corrector: worker spawn failed: {error}");
+        if !self.corrector.start(
+            move |cancel| match corrector::run_cancellable(request, cancel) {
+                Ok(()) => log::info!("corrector: ok"),
+                Err(CorrectError::Cancelled) => log::info!("corrector: cancelled"),
+                Err(error) => log::warn!("corrector: {error}"),
+            },
+        ) {
+            log::warn!("corrector: start rejected");
         }
     }
 
@@ -209,6 +191,7 @@ impl App {
         let layouts = collect_layouts();
         hook::set_layouts(&layouts);
         hook::set_enabled(config.enabled);
+        hook::set_corrector_enabled(config.corrector.enabled);
 
         log::info!(
             "конфиг перезагружен: {}; раскладки: EN={}, RU={}, UA={}",
@@ -229,6 +212,9 @@ impl App {
         log::info!("shutdown: снятие хука и восстановление раскладки");
         self.hook.take();
         self.indicator.hide_now();
+        if !self.corrector.shutdown(Duration::from_secs(3)) {
+            log::warn!("shutdown: corrector worker не завершился");
+        }
         layout_apply::wait_for_workers(Duration::from_millis(1000));
         self.restore_original_layout();
         self.controller.set_handler(None, ptr::null_mut());
