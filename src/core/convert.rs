@@ -125,8 +125,11 @@ pub fn build_layout_map(hkl: Hkl) -> LayoutMap {
     let mut key_state = [0u8; 256];
 
     for vk in 0x20u32..=0xDF {
-        // Numpad и Win-клавиши не участвуют в конвертации.
-        if (0x60..=0x69).contains(&vk) || vk == 0x5B || vk == 0x5C {
+        // Numpad (0x60..=0x6F) и Win-клавиши не участвуют в конвертации.
+        // Numpad-операторы `* + - . /` дают те же символы, что основной ряд,
+        // но идут раньше по VK и перебивали бы reverse-карту (`.` → `,`
+        // вместо `ю`). Поэтому исключаем весь numpad-диапазон.
+        if (0x60..=0x6F).contains(&vk) || vk == 0x5B || vk == 0x5C {
             continue;
         }
 
@@ -305,6 +308,7 @@ fn fallback_entries(lang: Lang) -> Vec<(u8, bool, char)> {
             entries.push((VK_OEM_3, false, 'ё'));
             entries.push((VK_OEM_3, true, 'Ё'));
             entries.push((VK_OEM_5, false, '\\'));
+            entries.push((VK_OEM_5, true, '/'));
             entries.push((VK_OEM_1, false, 'ж'));
             entries.push((VK_OEM_1, true, 'Ж'));
             entries.push((VK_OEM_7, false, 'э'));
@@ -324,6 +328,7 @@ fn fallback_entries(lang: Lang) -> Vec<(u8, bool, char)> {
             entries.push((VK_OEM_3, false, '\''));
             entries.push((VK_OEM_3, true, '~'));
             entries.push((VK_OEM_5, false, '\\'));
+            entries.push((VK_OEM_5, true, '/'));
             entries.push((VK_OEM_1, false, 'ж'));
             entries.push((VK_OEM_1, true, 'Ж'));
             entries.push((VK_OEM_7, false, 'є'));
@@ -389,6 +394,23 @@ mod tests {
     }
 
     #[test]
+    fn punctuation_converts_by_main_row_not_numpad() {
+        let en = map_from_fallback(Lang::En);
+        let ru = map_from_fallback(Lang::Ru);
+        let uk = map_from_fallback(Lang::Uk);
+
+        assert_eq!(convert_text(".", &en, &ru), "ю");
+        assert_eq!(convert_text("/", &en, &ru), ".");
+        assert_eq!(convert_text(",", &ru, &en), "?");
+        assert_eq!(convert_text("/", &ru, &en), "|");
+
+        assert_eq!(convert_text(".", &en, &uk), "ю");
+        assert_eq!(convert_text("/", &en, &uk), ".");
+        assert_eq!(convert_text(",", &uk, &en), "?");
+        assert_eq!(convert_text("/", &uk, &en), "|");
+    }
+
+    #[test]
     fn russian_converts_back_to_latin() {
         let en = map_from_fallback(Lang::En);
         let ru = map_from_fallback(Lang::Ru);
@@ -451,7 +473,7 @@ mod tests {
         for lang in [Lang::En, Lang::Ru, Lang::Uk] {
             let map = map_from_fallback(lang);
             assert!(
-                map.entries().all(|(vk, _, _)| !(0x60..=0x69).contains(&vk)),
+                map.entries().all(|(vk, _, _)| !(0x60..=0x6F).contains(&vk)),
                 "numpad VK leaked into {lang:?} map"
             );
         }
@@ -494,9 +516,13 @@ mod tests {
         assert_eq!(convert_text("ghbdtn", &en, &ru), "привет");
         assert_eq!(convert_text("GHBDTN", &en, &ru), "ПРИВЕТ");
         assert_eq!(convert_text("~@#&", &en, &ru), "Ё\"№?");
+        assert_eq!(convert_text(".", &en, &ru), "ю");
+        assert_eq!(convert_text("/", &en, &ru), ".");
         assert_eq!(convert_text("привет", &ru, &en), "ghbdtn");
         assert_eq!(convert_text("ПРИВЕТ", &ru, &en), "GHBDTN");
         assert_eq!(convert_text("Ё\"№?", &ru, &en), "~@#&");
+        assert_eq!(convert_text(",", &ru, &en), "?");
+        assert_eq!(convert_text("/", &ru, &en), "|");
         assert_eq!(convert_text("1234567890", &en, &ru), "1234567890");
     }
 
@@ -515,6 +541,10 @@ mod tests {
         assert_eq!(convert_text("]", &en, &uk), "ї");
         assert_eq!(convert_text("s", &en, &uk), "і");
         assert_eq!(convert_text("'", &en, &uk), "є");
+        assert_eq!(convert_text(".", &en, &uk), "ю");
+        assert_eq!(convert_text("/", &en, &uk), ".");
         assert_eq!(convert_text("їіє", &uk, &en), "]s'");
+        assert_eq!(convert_text(",", &uk, &en), "?");
+        assert_eq!(convert_text("/", &uk, &en), "|");
     }
 }

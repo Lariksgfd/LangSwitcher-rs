@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::fmt;
 
+use windows::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType, WriteFile};
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE, WriteConsoleW,
 };
@@ -90,25 +91,42 @@ pub fn usage() -> String {
     )
 }
 
-/// Подключается к консоли родительского процесса. `false` — консоли нет.
-pub fn attach_console() -> bool {
-    unsafe { AttachConsole(ATTACH_PARENT_PROCESS).is_ok() }
-}
-
 /// Печатает строку в stdout, если он доступен (GUI-подсистема своей консоли не имеет).
+///
+/// Для консоли используется `WriteConsoleW` (UTF-16), для перенаправленного
+/// stdout/пайпа — `WriteFile` с UTF-8. `AttachConsole` вызывается только для
+/// консольного handle, чтобы не потерять файл при `--version > file`.
 pub fn print_line(text: &str) {
-    let Ok(handle) = (unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }) else {
-        return;
+    let handle = match unsafe { GetStdHandle(STD_OUTPUT_HANDLE) } {
+        Ok(handle) if !handle.is_invalid() => handle,
+        _ => {
+            if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_err() {
+                return;
+            }
+            match unsafe { GetStdHandle(STD_OUTPUT_HANDLE) } {
+                Ok(handle) if !handle.is_invalid() => handle,
+                _ => return,
+            }
+        }
     };
-    if handle.is_invalid() {
-        return;
+
+    if unsafe { GetFileType(handle) } == FILE_TYPE_CHAR {
+        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+        let mut buffer: Vec<u16> = text.encode_utf16().collect();
+        buffer.push(u16::from(b'\n'));
+        let mut written = 0u32;
+        if unsafe { WriteConsoleW(handle, &buffer, Some(&mut written), None) }.is_ok()
+            && written > 0
+        {
+            return;
+        }
     }
 
-    let mut buffer: Vec<u16> = text.encode_utf16().collect();
-    buffer.push(u16::from(b'\n'));
+    let mut utf8 = text.as_bytes().to_vec();
+    utf8.push(b'\n');
     let mut written = 0u32;
     unsafe {
-        let _ = WriteConsoleW(handle, &buffer, Some(&mut written), None);
+        let _ = WriteFile(handle, Some(&utf8), Some(&mut written), None);
     }
 }
 

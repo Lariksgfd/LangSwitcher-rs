@@ -22,10 +22,8 @@ fn main() {
         Ok(action) => action,
         Err(error) => {
             log::error!("неизвестный аргумент: {}", error.arg());
-            if cli::attach_console() {
-                cli::print_line(&error.to_string());
-                cli::print_line(&cli::usage());
-            }
+            cli::print_line(&error.to_string());
+            cli::print_line(&cli::usage());
             std::process::exit(2);
         }
     };
@@ -34,15 +32,11 @@ fn main() {
         cli::Action::Version => {
             let version = format!("{} {}", cli::BINARY_NAME, cli::VERSION);
             log::info!("запрошена версия: {version}");
-            if cli::attach_console() {
-                cli::print_line(&version);
-            }
+            cli::print_line(&version);
         }
         cli::Action::Help => {
             log::info!("запрошена справка");
-            if cli::attach_console() {
-                cli::print_line(&cli::usage());
-            }
+            cli::print_line(&cli::usage());
         }
         cli::Action::DumpMaps => {
             log::info!("запрошен дамп карт раскладок");
