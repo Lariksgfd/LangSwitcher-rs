@@ -25,7 +25,9 @@ use crate::core::lang::{Hkl, Lang, lang_of};
 use crate::core::layouts::{LayoutSet, collect_layouts};
 use crate::platform::controller::{Command, Controller};
 use crate::platform::hook::{self, Hook};
-use crate::platform::layout_apply::{apply_layout_blocking, layout_of_window, request_layout};
+use crate::platform::layout_apply::{
+    apply_layout_blocking, layout_of_window, request_layout, wait_for_workers,
+};
 use crate::selftest::{create_test_window, destroy_test_window};
 
 const WATCHDOG_SECS: u64 = 90;
@@ -131,6 +133,7 @@ pub fn run() -> i32 {
         context.fails.fetch_add(1, Ordering::AcqRel);
     }
     drop(hook);
+    wait_for_workers(Duration::from_millis(1000));
 
     if !original.is_none() {
         let _ = apply_layout_blocking(original, Some(test_window));

@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::time::Duration;
 
 use thiserror::Error;
 use windows::Win32::Foundation::HWND;
@@ -167,6 +168,7 @@ impl App {
         log::info!("shutdown: снятие хука и восстановление раскладки");
         self.hook.take();
         self.indicator.hide_now();
+        layout_apply::wait_for_workers(Duration::from_millis(1000));
         self.restore_original_layout();
         self.controller.set_handler(None, ptr::null_mut());
     }
@@ -183,13 +185,28 @@ impl App {
         }
 
         let current = layout_apply::layout_of_window(foreground);
-        if lang_of(current) == lang_of(self.original_layout) {
-            log::info!("restore: раскладка уже исходная");
+        if current == self.original_layout {
+            log::info!(
+                "restore: раскладка уже исходная ({} @ {})",
+                lang_of(self.original_layout).label(),
+                hkl_hex(self.original_layout)
+            );
             return;
         }
 
+        log::info!(
+            "restore: {} @ {} (сейчас {} @ {})",
+            lang_of(self.original_layout).label(),
+            hkl_hex(self.original_layout),
+            lang_of(current).label(),
+            hkl_hex(current)
+        );
         if layout_apply::apply_layout_blocking(self.original_layout, Some(foreground)) {
-            log::info!("restore: {} ok", lang_of(self.original_layout).label());
+            log::info!(
+                "restore: {} @ {} ok",
+                lang_of(self.original_layout).label(),
+                hkl_hex(self.original_layout)
+            );
         } else {
             log::warn!("restore: не удалось вернуть раскладку");
         }
@@ -214,6 +231,10 @@ fn describe_layout(layout: Option<Hkl>) -> String {
         Some(layout) => format!("{}@0x{:X}", lang_of(layout).label(), layout.raw()),
         None => "нет".to_string(),
     }
+}
+
+fn hkl_hex(layout: Hkl) -> String {
+    format!("0x{:08X}", layout.raw() as usize)
 }
 
 fn describe_hwnd(hwnd: HWND) -> String {

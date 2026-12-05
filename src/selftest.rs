@@ -19,7 +19,9 @@ use crate::core::lang::{Hkl, Lang, lang_of};
 use crate::core::layouts::collect_layouts;
 use crate::platform::indicator::Indicator;
 use crate::platform::indicator::render::GdiPlus;
-use crate::platform::layout_apply::{apply_layout_blocking, layout_of_window, request_layout};
+use crate::platform::layout_apply::{
+    apply_layout_blocking, layout_of_window, request_layout, wait_for_workers,
+};
 
 const TEST_CLASS: PCWSTR = w!("LangSwitcherTestTarget");
 const TEST_TITLE: PCWSTR = w!("LangSwitcher test target");
@@ -134,6 +136,8 @@ pub fn run() -> i32 {
     } else {
         log::info!("async request EN: SKIP (not installed)");
     }
+
+    wait_for_workers(Duration::from_millis(1000));
 
     if original.is_none() {
         log::info!("restore original: SKIP (unknown layout)");
