@@ -27,7 +27,7 @@ use crate::core::layouts::{LayoutSet, collect_layouts, next_layout_for};
 use crate::platform::controller::{Command, Controller};
 use crate::platform::hook::{self, Hook};
 use crate::platform::layout_apply::{
-    apply_layout_blocking, foreground_layout, layout_of_window, request_layout, wait_for_workers,
+    apply_layout_blocking, layout_of_window, request_layout, wait_for_workers,
 };
 use crate::selftest::{create_test_window, destroy_test_window};
 
@@ -78,6 +78,63 @@ impl PassiveContext {
             stop: AtomicBool::new(false),
         }
     }
+}
+
+trait PassiveHost {
+    fn foreground(&self) -> isize;
+    fn layout_of(&self, foreground: isize) -> Hkl;
+    fn send_combo(&self, with_shift: bool);
+    fn apply_layout(&self, foreground: isize, target: Hkl) -> bool;
+}
+
+struct Win32PassiveHost;
+
+impl PassiveHost for Win32PassiveHost {
+    fn foreground(&self) -> isize {
+        unsafe { GetForegroundWindow() }.0 as isize
+    }
+
+    fn layout_of(&self, foreground: isize) -> Hkl {
+        layout_of_window(HWND(foreground as *mut c_void))
+    }
+
+    fn send_combo(&self, with_shift: bool) {
+        send_combo(with_shift);
+    }
+
+    fn apply_layout(&self, foreground: isize, target: Hkl) -> bool {
+        apply_layout_blocking(target, Some(HWND(foreground as *mut c_void)))
+    }
+}
+
+/// Захватывает foreground и HKL именно этого HWND, без повторного GetForegroundWindow.
+fn capture_original(host: &dyn PassiveHost) -> Option<(isize, Hkl)> {
+    let foreground = host.foreground();
+    if foreground == 0 {
+        return None;
+    }
+    let layout = host.layout_of(foreground);
+    if layout.is_none() {
+        return None;
+    }
+    Some((foreground, layout))
+}
+
+fn passive_has_targets(targets: PassiveTargets) -> bool {
+    targets.win_space.is_some() || targets.shift_win_space.is_some()
+}
+
+/// Восстанавливает HKL только у captured-окна и только если foreground не сменился.
+fn restore_original(host: &dyn PassiveHost, captured: isize, original: Hkl) -> bool {
+    let foreground = host.foreground();
+    if foreground != captured {
+        log::warn!(
+            "passive restore: foreground изменился, чужое окно {} не трогаю",
+            handle_hex(foreground)
+        );
+        return false;
+    }
+    host.apply_layout(captured, original)
 }
 
 /// `0` — PASS, `1` — FAIL.
@@ -212,19 +269,20 @@ pub fn run_passive() -> i32 {
     warn_old_instance();
 
     let layouts = collect_layouts();
-    let original_foreground = unsafe { GetForegroundWindow() };
-    if original_foreground.is_invalid() {
-        log::error!("passive: нет foreground-окна");
+    let host = Win32PassiveHost;
+    let Some((original_foreground, original)) = capture_original(&host) else {
+        log::error!("passive: не удалось захватить foreground/HKL");
         return 1;
-    }
-
-    let original = foreground_layout();
-    if original.is_none() {
-        log::error!("passive: не удалось определить HKL foreground-окна");
-        return 1;
-    }
+    };
 
     let targets = passive_targets(&layouts, original);
+    if !passive_has_targets(targets) {
+        log::error!(
+            "passive: SKIP/FAIL — ни Win+Space, ни Shift+Win+Space нечего проверять; exit 1"
+        );
+        return 1;
+    }
+
     log::info!(
         "passive original: {} @ {}; Win+Space -> {}; Shift+Win+Space -> {}",
         lang_of(original).label(),
@@ -260,13 +318,19 @@ pub fn run_passive() -> i32 {
         }
     };
 
-    let foreground_raw = original_foreground.0 as isize;
     let worker_context = Arc::clone(&context);
     let worker = match thread::Builder::new()
         .name("hooktest-passive".to_string())
         .spawn(move || {
             let _done = DoneGuard(&worker_context.done);
-            run_passive_steps(&worker_context, original, foreground_raw, targets);
+            let host = Win32PassiveHost;
+            run_passive_steps(
+                &worker_context,
+                &host,
+                original,
+                original_foreground,
+                targets,
+            );
         }) {
         Ok(worker) => worker,
         Err(error) => {
@@ -314,39 +378,38 @@ pub fn run_passive() -> i32 {
         fails += 1;
     }
 
-    let final_foreground = unsafe { GetForegroundWindow() };
+    let final_foreground = host.foreground();
     if final_foreground != original_foreground {
         log::error!(
             "passive: foreground изменился: want {}, got {}",
-            hwnd_hex(original_foreground),
-            hwnd_hex(final_foreground)
+            handle_hex(original_foreground),
+            handle_hex(final_foreground)
         );
         fails = fails.max(1);
     }
 
-    let final_layout = foreground_layout();
+    let final_layout = host.layout_of(original_foreground);
     if final_layout != original {
         log::error!(
-            "passive: HKL изменился: want {} @ {}, got {} @ {}; пробую restore",
+            "passive: HKL изменился: want {} @ {}, got {} @ {}",
             lang_of(original).label(),
             hkl_hex(original),
             lang_of(final_layout).label(),
             hkl_hex(final_layout)
         );
-        let target_window = HWND(foreground_raw as *mut c_void);
-        if apply_layout_blocking(original, Some(target_window)) {
+        if restore_original(&host, original_foreground, original) {
             log::info!(
                 "passive restore: {} @ {} ok",
                 lang_of(original).label(),
                 hkl_hex(original)
             );
         } else {
-            log::warn!("passive restore: не удалось вернуть исходный HKL");
+            log::warn!("passive restore: не выполнен (foreground сменился или apply не удался)");
         }
         fails = fails.max(1);
     }
 
-    if foreground_layout() != original {
+    if host.layout_of(original_foreground) != original {
         fails = fails.max(1);
     }
 
@@ -359,15 +422,22 @@ pub fn run_passive() -> i32 {
 
 fn run_passive_steps(
     context: &PassiveContext,
+    host: &dyn PassiveHost,
     original: Hkl,
-    foreground_raw: isize,
+    original_foreground: isize,
     targets: PassiveTargets,
 ) {
-    let foreground = HWND(foreground_raw as *mut c_void);
-
     if let Some(expected) = targets.win_space {
         passive_step(context, 1);
-        if !run_passive_combo(context, false, expected, original, foreground, "Win+Space") {
+        if !run_passive_combo(
+            context,
+            host,
+            false,
+            expected,
+            original,
+            original_foreground,
+            "Win+Space",
+        ) {
             return;
         }
     }
@@ -376,10 +446,11 @@ fn run_passive_steps(
         passive_step(context, 2);
         if !run_passive_combo(
             context,
+            host,
             true,
             expected,
             original,
-            foreground,
+            original_foreground,
             "Shift+Win+Space",
         ) {
             return;
@@ -391,28 +462,41 @@ fn run_passive_steps(
 
 fn run_passive_combo(
     context: &PassiveContext,
+    host: &dyn PassiveHost,
     with_shift: bool,
     expected: Hkl,
     original: Hkl,
-    foreground: HWND,
+    original_foreground: isize,
     label: &str,
 ) -> bool {
     if context.stop.load(Ordering::Acquire) {
         return false;
     }
 
+    let pre_foreground = host.foreground();
+    if pre_foreground != original_foreground {
+        log::error!(
+            "passive {label}: foreground сменился до SendInput (want {}, got {}); combo не отправлена",
+            handle_hex(original_foreground),
+            handle_hex(pre_foreground)
+        );
+        context.fails.fetch_add(1, Ordering::AcqRel);
+        context.stop.store(true, Ordering::Release);
+        return false;
+    }
+
     context.last_target.store(0, Ordering::Release);
     context.target_count.store(0, Ordering::Release);
-    send_combo(with_shift);
+    host.send_combo(with_shift);
 
-    let current = foreground_layout();
-    let current_foreground = unsafe { GetForegroundWindow() };
+    let current_foreground = host.foreground();
+    let current = host.layout_of(current_foreground);
     let count = context.target_count.load(Ordering::Acquire);
     let recorded = Hkl::new(context.last_target.load(Ordering::Acquire));
 
     let target_ok = count == 1 && recorded == expected;
     let layout_ok = current == original;
-    let focus_ok = current_foreground == foreground;
+    let focus_ok = current_foreground == original_foreground;
 
     log::info!(
         "passive {label}: target={} @ {}, expected={} @ {}, count={count}, hkl={} @ {}, focus={}",
@@ -489,8 +573,8 @@ fn hkl_hex(hkl: Hkl) -> String {
     format!("0x{:08X}", hkl.raw() as usize)
 }
 
-fn hwnd_hex(hwnd: HWND) -> String {
-    format!("0x{:X}", hwnd.0 as usize)
+fn handle_hex(raw: isize) -> String {
+    format!("0x{:X}", raw as usize)
 }
 
 fn run_worker(context: Arc<HookTestContext>, layouts: LayoutSet, original: Hkl) {
@@ -747,11 +831,74 @@ fn fail(context: &HookTestContext, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, PoisonError};
 
     const EN: Hkl = Hkl::new(0x0409_0409);
     const RU: Hkl = Hkl::new(0x0419_0419);
     const UK: Hkl = Hkl::new(0x0422_0422);
     const DE: Hkl = Hkl::new(0x0407_0407);
+    const FG_A: isize = 0x1001;
+    const FG_B: isize = 0x2002;
+
+    struct FakePassiveHost {
+        foregrounds: Mutex<Vec<isize>>,
+        layouts: HashMap<isize, Hkl>,
+        sends: AtomicI32,
+        applies: Mutex<Vec<(isize, Hkl)>>,
+    }
+
+    impl FakePassiveHost {
+        fn new(foregrounds: Vec<isize>, layouts: &[(isize, Hkl)]) -> Self {
+            Self {
+                foregrounds: Mutex::new(foregrounds),
+                layouts: layouts.iter().copied().collect(),
+                sends: AtomicI32::new(0),
+                applies: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn send_count(&self) -> i32 {
+            self.sends.load(Ordering::Acquire)
+        }
+
+        fn apply_calls(&self) -> Vec<(isize, Hkl)> {
+            self.applies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl PassiveHost for FakePassiveHost {
+        fn foreground(&self) -> isize {
+            let mut values = self
+                .foregrounds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if values.len() > 1 {
+                values.remove(0)
+            } else {
+                values.first().copied().unwrap_or(0)
+            }
+        }
+
+        fn layout_of(&self, foreground: isize) -> Hkl {
+            self.layouts.get(&foreground).copied().unwrap_or(Hkl::NONE)
+        }
+
+        fn send_combo(&self, _with_shift: bool) {
+            self.sends.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn apply_layout(&self, foreground: isize, target: Hkl) -> bool {
+            self.applies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((foreground, target));
+            true
+        }
+    }
 
     fn full_set() -> LayoutSet {
         LayoutSet {
@@ -826,5 +973,66 @@ mod tests {
 
         assert_eq!(context.last_target.load(Ordering::Acquire), 0x0409_0409);
         assert_eq!(context.target_count.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn passive_original_uses_captured_foreground_hkl() {
+        let host = FakePassiveHost::new(vec![FG_A, FG_B], &[(FG_A, RU), (FG_B, EN)]);
+
+        let (captured, original) = capture_original(&host).unwrap();
+        assert_eq!(captured, FG_A);
+        assert_eq!(
+            original, RU,
+            "HKL должен читаться у captured HWND, а не у повторно взятого foreground"
+        );
+    }
+
+    #[test]
+    fn passive_blocks_combo_when_focus_changes_before_send() {
+        let context = PassiveContext::new();
+        let host = FakePassiveHost::new(vec![FG_B], &[(FG_A, RU), (FG_B, EN)]);
+
+        let ok = run_passive_combo(&context, &host, false, EN, RU, FG_A, "test");
+        assert!(!ok);
+        assert_eq!(host.send_count(), 0, "SendInput не должен вызываться");
+        assert_eq!(context.fails.load(Ordering::Acquire), 1);
+        assert!(context.stop.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn passive_restore_guard_skips_foreign_foreground() {
+        let host = FakePassiveHost::new(vec![FG_B], &[(FG_A, RU), (FG_B, EN)]);
+
+        let restored = restore_original(&host, FG_A, RU);
+        assert!(!restored);
+        assert!(
+            host.apply_calls().is_empty(),
+            "restore не должен трогать чужое foreground-окно"
+        );
+    }
+
+    #[test]
+    fn passive_restore_targets_captured_hwnd() {
+        let host = FakePassiveHost::new(vec![FG_A], &[(FG_A, RU)]);
+
+        let restored = restore_original(&host, FG_A, RU);
+        assert!(restored);
+        assert_eq!(host.apply_calls(), vec![(FG_A, RU)]);
+    }
+
+    #[test]
+    fn passive_without_targets_is_not_runnable() {
+        let empty = LayoutSet::default();
+        let no_targets = passive_targets(&empty, EN);
+        assert_eq!(
+            no_targets,
+            PassiveTargets {
+                win_space: None,
+                shift_win_space: None,
+            }
+        );
+        assert!(!passive_has_targets(no_targets));
+
+        assert!(passive_has_targets(passive_targets(&full_set(), RU)));
     }
 }
