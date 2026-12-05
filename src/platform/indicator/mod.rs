@@ -52,14 +52,14 @@ const BASE_FONT: f64 = 15.0;
 /// Обычное скрытие: не раньше `min_visible_ms`, даже если `hide_delay_ms` меньше.
 fn normal_hide_delay(config: &IndicatorConfig) -> u32 {
     config
-        .hide_delay_ms
+        .hide_delay_ms_u32()
         .clamp(50, 5000)
-        .max(config.min_visible_ms)
+        .max(config.min_visible_ms_u32())
 }
 
 /// Страховочное скрытие: 2000 мс, но не раньше `min_visible_ms`.
 fn fallback_hide_delay(config: &IndicatorConfig) -> u32 {
-    FALLBACK_HIDE_MS.max(config.min_visible_ms)
+    FALLBACK_HIDE_MS.max(config.min_visible_ms_u32())
 }
 
 /// Метрики окна в физических пикселях с учётом DPI.
@@ -132,9 +132,9 @@ impl IndicatorState {
         self.refresh_resources();
         self.place_and_size(hwnd);
 
-        if let Err(error) =
-            unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), self.config.opacity, LWA_ALPHA) }
-        {
+        if let Err(error) = unsafe {
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), self.config.opacity_u8(), LWA_ALPHA)
+        } {
             log::warn!("индикатор: прозрачность не применилась: {error}");
         }
 
@@ -174,8 +174,9 @@ impl IndicatorState {
         let _ = unsafe { KillTimer(Some(hwnd), TIMER_HIDE) };
 
         let elapsed = self.shown_at.elapsed().as_millis() as u32;
-        if elapsed < self.config.min_visible_ms {
-            let remaining = (self.config.min_visible_ms - elapsed).max(1);
+        let min_visible_ms = self.config.min_visible_ms_u32();
+        if elapsed < min_visible_ms {
+            let remaining = (min_visible_ms - elapsed).max(1);
             unsafe {
                 let _ = SetTimer(Some(hwnd), TIMER_HIDE, remaining, None);
             }
@@ -353,7 +354,7 @@ impl Indicator {
         }?;
 
         if let Err(error) = unsafe {
-            SetLayeredWindowAttributes(hwnd, COLORREF(0), config.indicator.opacity, LWA_ALPHA)
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), config.indicator.opacity_u8(), LWA_ALPHA)
         } {
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -393,7 +394,7 @@ impl Indicator {
                 SetLayeredWindowAttributes(
                     self.hwnd,
                     COLORREF(0),
-                    self.state.config.opacity,
+                    self.state.config.opacity_u8(),
                     LWA_ALPHA,
                 )
             };

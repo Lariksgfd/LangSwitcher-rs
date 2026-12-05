@@ -33,6 +33,7 @@ pub const WM_APP_RELOAD: u32 = WM_APP + 5;
 pub const WM_APP_QUIT: u32 = WM_APP + 6;
 pub const WM_APP_TRAY: u32 = WM_APP + 7;
 pub const WM_APP_TRAY_AUTOSTART: u32 = WM_APP + 8;
+pub const WM_APP_RESOLVE_PROCESS: u32 = WM_APP + 9;
 
 /// Команда, которую UI-поток исполняет в обычном порядке сообщений.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,10 +44,11 @@ pub enum Command {
     ReloadConfig,
     Quit,
     ToggleAutostart,
+    ResolveForeground { hwnd: isize, pid: u32 },
 }
 
 /// Преобразует `WM_APP`-сообщение в команду приложения.
-pub fn command_for_message(message: u32, wparam: usize) -> Option<Command> {
+pub fn command_for_message(message: u32, wparam: usize, lparam: isize) -> Option<Command> {
     match message {
         WM_APP_SWITCH => Some(Command::Switch(Hkl::new(wparam as isize))),
         WM_APP_HIDE => Some(Command::Hide),
@@ -54,6 +56,10 @@ pub fn command_for_message(message: u32, wparam: usize) -> Option<Command> {
         WM_APP_RELOAD => Some(Command::ReloadConfig),
         WM_APP_QUIT => Some(Command::Quit),
         WM_APP_TRAY_AUTOSTART => Some(Command::ToggleAutostart),
+        WM_APP_RESOLVE_PROCESS => Some(Command::ResolveForeground {
+            hwnd: wparam as isize,
+            pid: lparam as u32,
+        }),
         _ => None,
     }
 }
@@ -170,9 +176,10 @@ unsafe extern "system" fn controller_proc(
     let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ControllerState;
     if !raw.is_null() {
         let state = unsafe { &*raw };
-        if let (Some(command), Some(handler)) =
-            (command_for_message(message, wparam.0), state.handler)
-        {
+        if let (Some(command), Some(handler)) = (
+            command_for_message(message, wparam.0, lparam.0),
+            state.handler,
+        ) {
             handler(state.context, command);
             return LRESULT(0);
         }
@@ -195,6 +202,7 @@ mod tests {
             WM_APP_QUIT,
             WM_APP_TRAY,
             WM_APP_TRAY_AUTOSTART,
+            WM_APP_RESOLVE_PROCESS,
         ];
         for (index, left) in messages.iter().enumerate() {
             for right in &messages[index + 1..] {
@@ -212,24 +220,31 @@ mod tests {
     #[test]
     fn messages_map_to_commands() {
         assert_eq!(
-            command_for_message(WM_APP_SWITCH, 0x0419_0419),
+            command_for_message(WM_APP_SWITCH, 0x0419_0419, 0),
             Some(Command::Switch(Hkl::new(0x0419_0419)))
         );
-        assert_eq!(command_for_message(WM_APP_HIDE, 0), Some(Command::Hide));
+        assert_eq!(command_for_message(WM_APP_HIDE, 0, 0), Some(Command::Hide));
         assert_eq!(
-            command_for_message(WM_APP_CORRECT, 10),
+            command_for_message(WM_APP_CORRECT, 10, 0),
             Some(Command::Correct { words: 10 })
         );
         assert_eq!(
-            command_for_message(WM_APP_RELOAD, 0),
+            command_for_message(WM_APP_RELOAD, 0, 0),
             Some(Command::ReloadConfig)
         );
-        assert_eq!(command_for_message(WM_APP_QUIT, 0), Some(Command::Quit));
+        assert_eq!(command_for_message(WM_APP_QUIT, 0, 0), Some(Command::Quit));
         assert_eq!(
-            command_for_message(WM_APP_TRAY_AUTOSTART, 0),
+            command_for_message(WM_APP_TRAY_AUTOSTART, 0, 0),
             Some(Command::ToggleAutostart)
         );
-        assert_eq!(command_for_message(WM_APP_TRAY, 0), None);
-        assert_eq!(command_for_message(WM_APP + 99, 0), None);
+        assert_eq!(
+            command_for_message(WM_APP_RESOLVE_PROCESS, 0x1234, 5678),
+            Some(Command::ResolveForeground {
+                hwnd: 0x1234,
+                pid: 5678
+            })
+        );
+        assert_eq!(command_for_message(WM_APP_TRAY, 0, 0), None);
+        assert_eq!(command_for_message(WM_APP + 99, 0, 0), None);
     }
 }

@@ -94,9 +94,9 @@ impl Config {
     /// Приводит значения в безопасные диапазоны, не возвращая ошибок.
     pub fn validate(&mut self) {
         self.indicator.opacity = self.indicator.opacity.clamp(30, 255);
-        self.indicator.min_visible_ms = self.indicator.min_visible_ms.min(5000);
-        self.indicator.hide_delay_ms = self.indicator.hide_delay_ms.min(5000);
-        self.indicator.volume = self.indicator.volume.min(100);
+        self.indicator.min_visible_ms = self.indicator.min_visible_ms.clamp(0, 5000);
+        self.indicator.hide_delay_ms = self.indicator.hide_delay_ms.clamp(0, 5000);
+        self.indicator.volume = self.indicator.volume.clamp(0, 100);
 
         let accent = self.indicator.accent.trim();
         let accent_valid = accent.len() == 7
@@ -113,15 +113,12 @@ impl Config {
             .corrector
             .words_long
             .clamp(self.corrector.words_short, 200);
-        self.corrector.selection_retries = self.corrector.selection_retries.min(10);
+        self.corrector.selection_retries = self.corrector.selection_retries.clamp(0, 10);
         self.corrector.poll_attempts = self.corrector.poll_attempts.clamp(1, 100);
         self.corrector.poll_ms = self.corrector.poll_ms.clamp(5, 200);
-        const MAX_POLL_TOTAL_MS: u64 = 3000;
+        const MAX_POLL_TOTAL_MS: i64 = 3000;
         if self.corrector.poll_ms > 0 {
-            let max_attempts = MAX_POLL_TOTAL_MS
-                .checked_div(self.corrector.poll_ms)
-                .unwrap_or(1)
-                .max(1) as u32;
+            let max_attempts = (MAX_POLL_TOTAL_MS / self.corrector.poll_ms).max(1);
             self.corrector.poll_attempts = self.corrector.poll_attempts.min(max_attempts);
         }
         self.corrector.selection_delay_ms = self.corrector.selection_delay_ms.clamp(5, 500);
@@ -136,7 +133,10 @@ impl Config {
             self.corrector.hotkey_long = HotkeyKey::Disabled;
         }
 
-        self.logging.max_bytes = self.logging.max_bytes.clamp(MIN_LOG_BYTES, MAX_LOG_BYTES);
+        self.logging.max_bytes = self
+            .logging
+            .max_bytes
+            .clamp(MIN_LOG_BYTES as i64, MAX_LOG_BYTES as i64);
         self.logging.max_files = self.logging.max_files.clamp(1, 20);
 
         self.excluded_processes
@@ -199,14 +199,34 @@ pub struct IndicatorConfig {
     pub monitor: MonitorMode,
     pub theme: ThemeMode,
     pub accent: String,
-    pub opacity: u8,
-    pub min_visible_ms: u32,
-    pub hide_delay_ms: u32,
+    /// Широкий тип, чтобы `999` не ломал парсинг всего конфига; clamp в
+    /// [`Config::validate`].
+    pub opacity: i64,
+    pub min_visible_ms: i64,
+    pub hide_delay_ms: i64,
     pub language_code: LanguageCode,
     pub sound: bool,
     /// Громкость клика в процентах (0–100); `PlaySoundW` не умеет громкость,
     /// поэтому WAV масштабируется программно.
-    pub volume: u8,
+    pub volume: i64,
+}
+
+impl IndicatorConfig {
+    pub fn opacity_u8(&self) -> u8 {
+        self.opacity.clamp(30, 255) as u8
+    }
+
+    pub fn min_visible_ms_u32(&self) -> u32 {
+        self.min_visible_ms.clamp(0, 5000) as u32
+    }
+
+    pub fn hide_delay_ms_u32(&self) -> u32 {
+        self.hide_delay_ms.clamp(0, 5000) as u32
+    }
+
+    pub fn volume_u8(&self) -> u8 {
+        self.volume.clamp(0, 100) as u8
+    }
 }
 
 impl Default for IndicatorConfig {
@@ -231,16 +251,26 @@ impl Default for IndicatorConfig {
 pub struct CorrectorConfig {
     pub enabled: bool,
     pub default_cyrillic: CyrillicLayout,
-    pub words_short: usize,
-    pub words_long: usize,
-    pub selection_retries: u32,
-    pub poll_attempts: u32,
-    pub poll_ms: u64,
-    pub selection_delay_ms: u64,
-    pub key_delay_ms: u64,
-    pub paste_delay_ms: u64,
+    pub words_short: i64,
+    pub words_long: i64,
+    pub selection_retries: i64,
+    pub poll_attempts: i64,
+    pub poll_ms: i64,
+    pub selection_delay_ms: i64,
+    pub key_delay_ms: i64,
+    pub paste_delay_ms: i64,
     pub hotkey_short: HotkeyKey,
     pub hotkey_long: HotkeyKey,
+}
+
+impl CorrectorConfig {
+    pub fn words_short_usize(&self) -> usize {
+        self.words_short.clamp(1, 50) as usize
+    }
+
+    pub fn words_long_usize(&self) -> usize {
+        self.words_long.clamp(1, 200) as usize
+    }
 }
 
 impl Default for CorrectorConfig {
@@ -281,8 +311,19 @@ pub struct LoggingConfig {
     pub level: LogLevel,
     /// Порог ротации одного файла; `max_files` — общее число файлов,
     /// включая активный (`LangSwitcher.log`).
-    pub max_bytes: u64,
-    pub max_files: usize,
+    pub max_bytes: i64,
+    pub max_files: i64,
+}
+
+impl LoggingConfig {
+    pub fn max_bytes_u64(&self) -> u64 {
+        self.max_bytes
+            .clamp(MIN_LOG_BYTES as i64, MAX_LOG_BYTES as i64) as u64
+    }
+
+    pub fn max_files_usize(&self) -> usize {
+        self.max_files.clamp(1, 20) as usize
+    }
 }
 
 impl Default for LoggingConfig {
@@ -536,7 +577,7 @@ mod tests {
         assert_eq!(config.corrector.key_delay_ms, 200);
         assert_eq!(config.corrector.paste_delay_ms, 50);
         assert_eq!(config.indicator.volume, 100);
-        assert_eq!(config.logging.max_bytes, MIN_LOG_BYTES);
+        assert_eq!(config.logging.max_bytes, MIN_LOG_BYTES as i64);
         assert_eq!(config.logging.max_files, 1);
     }
 
@@ -567,13 +608,65 @@ mod tests {
     }
 
     #[test]
+    fn overflow_values_clamp_without_dropping_other_fields() {
+        let mut config: Config = toml::from_str(
+            r#"
+            enabled = false
+            excluded_processes = ["game.exe"]
+
+            [indicator]
+            opacity = 999
+            volume = 999
+            min_visible_ms = 99999999999
+            hide_delay_ms = -5
+
+            [corrector]
+            words_short = 100
+            words_long = 100
+            selection_retries = 99999999999
+
+            [tray]
+            enabled = true
+
+            [logging]
+            max_bytes = 9999999999999
+            max_files = 999
+            "#,
+        )
+        .unwrap();
+        config.validate();
+
+        assert!(!config.enabled);
+        assert_eq!(config.excluded_processes, vec!["game.exe".to_string()]);
+        assert!(config.tray.enabled);
+        assert_eq!(config.indicator.opacity, 255);
+        assert_eq!(config.indicator.volume, 100);
+        assert_eq!(config.indicator.min_visible_ms, 5000);
+        assert_eq!(config.indicator.hide_delay_ms, 0);
+        assert_eq!(config.corrector.words_short, 50);
+        assert_eq!(config.corrector.words_long, 100);
+        assert_eq!(config.corrector.selection_retries, 10);
+        assert_eq!(config.logging.max_bytes, MAX_LOG_BYTES as i64);
+        assert_eq!(config.logging.max_files, 20);
+    }
+
+    #[test]
+    fn words_long_allows_more_than_fifty() {
+        let mut config = Config::default();
+        config.corrector.words_long = 100;
+        config.validate();
+        assert_eq!(config.corrector.words_long, 100);
+        assert_eq!(config.corrector.words_long_usize(), 100);
+    }
+
+    #[test]
     fn validate_caps_poll_total() {
         let mut config = Config::default();
         config.corrector.poll_attempts = 100;
         config.corrector.poll_ms = 200;
         config.validate();
         assert_eq!(config.corrector.poll_attempts, 15);
-        assert!(u64::from(config.corrector.poll_attempts) * config.corrector.poll_ms <= 3000);
+        assert!(config.corrector.poll_attempts as u64 * config.corrector.poll_ms as u64 <= 3000);
     }
 
     #[test]

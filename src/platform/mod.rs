@@ -3,6 +3,8 @@
 pub mod autostart;
 pub mod clipboard;
 pub mod controller;
+pub mod exclusion;
+pub mod foreground_events;
 pub mod hook;
 pub mod indicator;
 pub mod input;

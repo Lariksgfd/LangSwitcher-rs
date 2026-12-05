@@ -24,8 +24,8 @@ fn main() {
         .unwrap_or_default();
     let _ = logging::init(logging::Options {
         level: early_logging.level.into(),
-        max_bytes: early_logging.max_bytes,
-        max_files: early_logging.max_files,
+        max_bytes: early_logging.max_bytes_u64(),
+        max_files: early_logging.max_files_usize(),
     });
     log::info!("{} {} запускается", cli::BINARY_NAME, cli::VERSION);
 
@@ -38,6 +38,12 @@ fn main() {
             std::process::exit(2);
         }
     };
+
+    // Диагностика должна писать карты/шаги независимо от logging.level из
+    // конфига. Меняем только текущий уровень, файл на диске не трогаем.
+    if let Some(level) = forced_log_level(action) {
+        logging::set_level(level);
+    }
 
     let code = match action {
         cli::Action::Version => {
@@ -148,5 +154,34 @@ fn enable_dpi_awareness() {
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
     {
         log::debug!("DPI awareness уже установлен или недоступен: {error}");
+    }
+}
+
+/// Команды диагностики игнорируют `logging.level = "warn"`, иначе
+/// `--dump-maps`/`--selftest` дают пустой лог.
+fn forced_log_level(action: cli::Action) -> Option<log::LevelFilter> {
+    match action {
+        cli::Action::DumpMaps | cli::Action::Selftest => Some(log::LevelFilter::Info),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_force_info_regardless_of_config_level() {
+        assert_eq!(
+            forced_log_level(cli::Action::DumpMaps),
+            Some(log::LevelFilter::Info)
+        );
+        assert_eq!(
+            forced_log_level(cli::Action::Selftest),
+            Some(log::LevelFilter::Info)
+        );
+        assert_eq!(forced_log_level(cli::Action::Run), None);
+        assert_eq!(forced_log_level(cli::Action::Version), None);
+        assert_eq!(forced_log_level(cli::Action::Quit), None);
     }
 }

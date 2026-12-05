@@ -31,32 +31,8 @@ pub fn any_match(patterns: &[String], exe_name: &str) -> bool {
     patterns.iter().any(|pattern| matches(pattern, exe_name))
 }
 
-/// Последнее решение по foreground-процессу.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CacheEntry {
-    pub hwnd: isize,
-    pub pid: u32,
-    pub excluded: bool,
-}
-
-/// Что делать с кэшем при новом событии.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CacheDecision {
-    Reuse(bool),
-    Resolve,
-}
-
-/// Переиспользует решение для того же окна/процесса, иначе требует
-/// перечитать имя exe. PID без HWND не считается валидным.
-pub fn cache_decision(cache: Option<CacheEntry>, hwnd: isize, pid: u32) -> CacheDecision {
-    match cache {
-        Some(entry) if entry.hwnd == hwnd => CacheDecision::Reuse(entry.excluded),
-        Some(entry) if pid != 0 && entry.pid == pid => CacheDecision::Reuse(entry.excluded),
-        _ => CacheDecision::Resolve,
-    }
-}
-
 /// Имя exe для PID. `OpenProcess` может не сработать для elevated-процесса.
+/// Вызывается только из UI-потока, не из LL-хука.
 pub fn exe_name_for_pid(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
@@ -158,42 +134,6 @@ mod tests {
     fn path_pattern_is_not_silently_broadened() {
         assert!(!matches(r"C:\Games\game.exe", "game.exe"));
         assert!(!matches(r"C:\Games\*.exe", "game.exe"));
-    }
-
-    #[test]
-    fn cache_reuses_same_window_and_pid() {
-        let entry = CacheEntry {
-            hwnd: 0x10,
-            pid: 100,
-            excluded: true,
-        };
-        assert_eq!(
-            cache_decision(Some(entry), 0x10, 100),
-            CacheDecision::Reuse(true)
-        );
-        // Другое окно того же процесса — имя exe не изменилось.
-        assert_eq!(
-            cache_decision(Some(entry), 0x20, 100),
-            CacheDecision::Reuse(true)
-        );
-        // Новый PID — перечитать процесс.
-        assert_eq!(
-            cache_decision(Some(entry), 0x20, 200),
-            CacheDecision::Resolve
-        );
-        assert_eq!(cache_decision(None, 0x10, 100), CacheDecision::Resolve);
-        assert_eq!(
-            cache_decision(
-                Some(CacheEntry {
-                    hwnd: 0x10,
-                    pid: 0,
-                    excluded: false,
-                }),
-                0x20,
-                0
-            ),
-            CacheDecision::Resolve
-        );
     }
 
     #[test]

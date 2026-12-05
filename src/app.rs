@@ -21,6 +21,8 @@ use crate::core::script::{CyrillicDefault, choose_cyrillic_layout};
 use crate::logging;
 use crate::platform::autostart;
 use crate::platform::controller::{Command, Controller, ControllerError};
+use crate::platform::exclusion;
+use crate::platform::foreground_events::ForegroundEvents;
 use crate::platform::hook::{self, Hook, HookError};
 use crate::platform::indicator::Indicator;
 use crate::platform::indicator::render::{GdiPlus, GdiPlusError};
@@ -59,8 +61,9 @@ fn run_inner(config_path: &Path) -> Result<(), AppError> {
     hook::set_layouts(&layouts);
     hook::set_enabled(config.enabled);
     hook::set_corrector_enabled(config.corrector.enabled);
-    apply_corrector_config(&config);
     let hook = Hook::install(controller.hwnd(), false)?;
+    apply_corrector_config(&config);
+    let foreground_events = ForegroundEvents::install();
     let tray = if config.tray.enabled {
         match Tray::new(controller.hwnd()) {
             Ok(tray) => Some(tray),
@@ -102,6 +105,7 @@ fn run_inner(config_path: &Path) -> Result<(), AppError> {
         indicator,
         controller,
         hook: Some(hook),
+        foreground_events,
         tray,
         original_foreground,
         original_layout,
@@ -122,6 +126,7 @@ struct App {
     indicator: Indicator,
     controller: Controller,
     hook: Option<Hook>,
+    foreground_events: Option<ForegroundEvents>,
     tray: Option<Tray>,
     original_foreground: HWND,
     original_layout: Hkl,
@@ -159,8 +164,8 @@ impl App {
             log::warn!("switch: запрос раскладки не отправлен");
         }
         self.indicator.show(target);
-        if self.config.indicator.sound && self.config.indicator.volume > 0 {
-            sound::play_click(self.config.indicator.volume);
+        if self.config.indicator.sound && self.config.indicator.volume_u8() > 0 {
+            sound::play_click(self.config.indicator.volume_u8());
         }
     }
 
@@ -185,7 +190,7 @@ impl App {
 
         let current = layout_apply::layout_of_window(HWND(focus.foreground() as *mut c_void));
         let request = CorrectionRequest {
-            words: words.clamp(1, 50),
+            words: words.clamp(1, 200),
             focus,
             thread_id,
             current,
@@ -215,7 +220,10 @@ impl App {
         hook::set_corrector_enabled(config.corrector.enabled);
         apply_corrector_config(&config);
         logging::set_level(config.logging.level.into());
-        logging::set_rotation(config.logging.max_bytes, config.logging.max_files);
+        logging::set_rotation(
+            config.logging.max_bytes_u64(),
+            config.logging.max_files_usize(),
+        );
         self.reconcile_tray(&config);
 
         log::info!(
@@ -256,6 +264,7 @@ impl App {
     fn shutdown(&mut self) {
         log::info!("shutdown: снятие хука и восстановление раскладки");
         self.tray.take();
+        self.foreground_events.take();
         self.hook.take();
         self.indicator.hide_now();
         if !self.corrector.shutdown(Duration::from_secs(3)) {
@@ -318,15 +327,16 @@ fn handle_command(context: *mut c_void, command: Command) {
         Command::ReloadConfig => app.reload_config(),
         Command::Quit => app.quit(),
         Command::ToggleAutostart => app.toggle_autostart(),
+        Command::ResolveForeground { hwnd, pid } => exclusion::resolve(hwnd, pid),
     }
 }
 
 fn apply_corrector_config(config: &Config) {
     hook::set_corrector_hotkeys(
         config.corrector.hotkey_short,
-        config.corrector.words_short,
+        config.corrector.words_short_usize(),
         config.corrector.hotkey_long,
-        config.corrector.words_long,
+        config.corrector.words_long_usize(),
     );
     hook::set_excluded_processes(&config.excluded_processes);
 }

@@ -200,9 +200,10 @@ pub fn build_layout_map_isolated(hkl: Hkl) -> LayoutMap {
         .unwrap_or_else(|_| LayoutMap::new(lang))
 }
 
-/// Пишет в лог карты EN/RU/UA и контрольные конвертации (без пользовательского текста).
+/// Строки диагностики карт EN/RU/UA и контрольных конвертаций
+/// (без пользовательского текста).
 #[cfg(windows)]
-pub fn dump_maps_to_log() {
+pub fn dump_maps_lines() -> Vec<String> {
     use crate::core::layouts::collect_layouts;
     use crate::core::script;
 
@@ -211,6 +212,7 @@ pub fn dump_maps_to_log() {
     let ru_map = layouts.ru.map(build_layout_map_isolated);
     let uk_map = layouts.uk.map(build_layout_map_isolated);
 
+    let mut lines = Vec::new();
     let maps = [
         ("EN", en_map.as_ref()),
         ("RU", ru_map.as_ref()),
@@ -218,13 +220,13 @@ pub fn dump_maps_to_log() {
     ];
     for (name, map) in maps {
         let Some(map) = map else {
-            log::info!("dump maps: {name} не установлена");
+            lines.push(format!("dump maps: {name} не установлена"));
             continue;
         };
 
         let text: String = map.entries().map(|(_, _, ch)| ch).collect();
         let counts = script::count_scripts(&text);
-        log::info!(
+        lines.push(format!(
             "dump maps: {} ({}) entries={} latin={} cyrillic={} target={:?}",
             name,
             map.lang().label(),
@@ -232,29 +234,41 @@ pub fn dump_maps_to_log() {
             counts.latin,
             counts.cyrillic,
             script::target_script(&text)
-        );
+        ));
 
         let mut entries: Vec<_> = map.entries().collect();
         entries.sort_unstable_by_key(|(vk, shift, _)| (*vk, *shift));
         for (vk, shift, ch) in entries {
-            log::info!(
+            lines.push(format!(
                 "dump {name} vk=0x{vk:02X} shift={} char=U+{:04X} '{ch}'",
                 u8::from(shift),
                 u32::from(ch)
-            );
+            ));
         }
     }
 
     if let (Some(en), Some(ru)) = (&en_map, &ru_map) {
-        log::info!(
+        lines.push(format!(
             "check EN->RU: 'ghbdtn' -> '{}', 'GHBDTN' -> '{}', '~@#&' -> '{}'",
             convert_text("ghbdtn", en, ru),
             convert_text("GHBDTN", en, ru),
             convert_text("~@#&", en, ru)
-        );
+        ));
     }
     if let (Some(en), Some(uk)) = (&en_map, &uk_map) {
-        log::info!("check EN->UA: \"]s'\" -> '{}'", convert_text("]s'", en, uk));
+        lines.push(format!(
+            "check EN->UA: \"]s'\" -> '{}'",
+            convert_text("]s'", en, uk)
+        ));
+    }
+    lines
+}
+
+/// Пишет строки [`dump_maps_lines`] в лог на уровне Info.
+#[cfg(windows)]
+pub fn dump_maps_to_log() {
+    for line in dump_maps_lines() {
+        log::info!("{line}");
     }
 }
 
@@ -370,6 +384,18 @@ mod tests {
             map.insert(vk, shift, ch);
         }
         map
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dump_maps_produces_info_lines() {
+        let lines = dump_maps_lines();
+        assert!(!lines.is_empty());
+        assert!(
+            lines.iter().any(|line| line.starts_with("dump maps:")),
+            "дамп должен содержать заголовки карт"
+        );
+        assert!(lines.iter().any(|line| line.starts_with("check EN->RU:")));
     }
 
     #[test]

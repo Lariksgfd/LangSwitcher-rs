@@ -7,7 +7,6 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 
 use thiserror::Error;
@@ -18,17 +17,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, VIRTUAL_KEY, VK_LSHIFT, VK_LWIN, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, HC_ACTION, HHOOK,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 use crate::config::HotkeyKey;
 use crate::core::lang::Hkl;
 use crate::core::layouts::{LayoutSet, next_layout_for};
-use crate::platform::controller::{WM_APP_CORRECT, WM_APP_HIDE, WM_APP_SWITCH};
+use crate::platform::controller::{
+    WM_APP_CORRECT, WM_APP_HIDE, WM_APP_RESOLVE_PROCESS, WM_APP_SWITCH,
+};
+use crate::platform::exclusion;
 use crate::platform::layout_apply::foreground_layout;
-use crate::platform::process;
 
 const DUMMY_VK: u16 = 0xE8;
 const VK_PAUSE_CODE: u32 = 0x13;
@@ -52,13 +53,6 @@ static HOTKEY_SHORT_VK: AtomicU32 = AtomicU32::new(VK_PAUSE_CODE);
 static HOTKEY_SHORT_WORDS: AtomicUsize = AtomicUsize::new(1);
 static HOTKEY_LONG_VK: AtomicU32 = AtomicU32::new(VK_SCROLL_CODE);
 static HOTKEY_LONG_WORDS: AtomicUsize = AtomicUsize::new(10);
-
-/// Маски исключений пишутся только при старте/`--reload`, читаются в хуке
-/// через `try_read` — без блокировки, если идёт замена списка.
-static EXCLUDED_PROCESSES: RwLock<Vec<String>> = RwLock::new(Vec::new());
-static FG_HWND: AtomicIsize = AtomicIsize::new(0);
-static FG_PID: AtomicU32 = AtomicU32::new(0);
-static FG_EXCLUDED: AtomicBool = AtomicBool::new(false);
 
 /// Ошибка установки хука.
 #[derive(Debug, Error)]
@@ -105,6 +99,7 @@ impl Hook {
 /// Сбрасывает состояние и запоминает target/test-mode, не трогая `ENABLED`.
 fn prepare_install(target_hwnd: HWND, test_mode: bool) {
     reset_state();
+    exclusion::reset_cache();
     TARGET.store(target_hwnd.0 as isize, Ordering::Release);
     TEST_MODE.store(test_mode, Ordering::Release);
 }
@@ -157,58 +152,47 @@ pub fn set_corrector_hotkeys(
     HOTKEY_LONG_WORDS.store(long_words.clamp(1, 200), Ordering::Release);
 }
 
-/// Обновляет список исключений и сбрасывает кэш foreground-процесса.
+/// Обновляет список исключений, сбрасывает кэш и просит UI-поток
+/// резолвить текущий foreground.
 pub fn set_excluded_processes(patterns: &[String]) {
-    if let Ok(mut guard) = EXCLUDED_PROCESSES.write() {
-        *guard = patterns.to_vec();
-    }
-    FG_HWND.store(0, Ordering::Release);
-    FG_PID.store(0, Ordering::Release);
-    FG_EXCLUDED.store(false, Ordering::Release);
+    exclusion::set_patterns(patterns);
+    request_foreground_resolution();
 }
 
-/// Исключён ли текущий foreground-процесс.
-///
-/// Кэш привязан к HWND/PID: имя процесса запрашивается только при смене
-/// foreground, а обычные нажатия читают атомарный флаг. `try_read` не
-/// блокирует хук на время `--reload`.
+/// Исключён ли текущий foreground-процесс. Только атомарный кэш и
+/// `PostMessage`: при промахе хук не резолвит процесс сам.
 pub fn foreground_excluded() -> bool {
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.is_invalid() {
-        FG_HWND.store(0, Ordering::Release);
-        FG_PID.store(0, Ordering::Release);
-        FG_EXCLUDED.store(false, Ordering::Release);
+    let Some((hwnd, pid)) = exclusion::foreground_identity() else {
+        exclusion::reset_cache();
+        return false;
+    };
+    exclusion::hook_excluded(hwnd, pid, |hwnd, pid| {
+        if !post_resolve_process(hwnd, pid) {
+            exclusion::clear_pending(hwnd, pid);
+        }
+    })
+}
+
+/// Просит UI-поток заполнить кэш для текущего foreground (warm-up по
+/// `EVENT_SYSTEM_FOREGROUND` и после `--reload`).
+pub fn request_foreground_resolution() {
+    exclusion::request_current(post_resolve_process);
+}
+
+fn post_resolve_process(hwnd: isize, pid: u32) -> bool {
+    let target = TARGET.load(Ordering::Acquire);
+    if target == 0 {
         return false;
     }
-
-    let raw = hwnd.0 as isize;
-    let cached_hwnd = FG_HWND.load(Ordering::Acquire);
-    let cached_pid = FG_PID.load(Ordering::Acquire);
-    let cache = (cached_hwnd != 0).then_some(process::CacheEntry {
-        hwnd: cached_hwnd,
-        pid: cached_pid,
-        excluded: FG_EXCLUDED.load(Ordering::Acquire),
-    });
-
-    let mut pid = 0u32;
     unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        PostMessageW(
+            Some(HWND(target as *mut c_void)),
+            WM_APP_RESOLVE_PROCESS,
+            WPARAM(hwnd as usize),
+            LPARAM(pid as isize),
+        )
+        .is_ok()
     }
-    let excluded = match process::cache_decision(cache, raw, pid) {
-        process::CacheDecision::Reuse(value) => value,
-        process::CacheDecision::Resolve if pid == 0 => false,
-        process::CacheDecision::Resolve => process::exe_name_for_pid(pid)
-            .map(|name| match EXCLUDED_PROCESSES.try_read() {
-                Ok(patterns) => process::any_match(&patterns, &name),
-                Err(_) => false,
-            })
-            .unwrap_or(false),
-    };
-
-    FG_HWND.store(raw, Ordering::Release);
-    FG_PID.store(pid, Ordering::Release);
-    FG_EXCLUDED.store(excluded, Ordering::Release);
-    excluded
 }
 
 fn hotkey_vk(key: HotkeyKey) -> u32 {
@@ -732,7 +716,7 @@ mod tests {
         };
         let long = HotkeyBinding {
             vk: VK_SCROLL_CODE,
-            words: 25,
+            words: 100,
         };
         assert_eq!(
             corrector_action(
@@ -760,8 +744,33 @@ mod tests {
                 &pause_held,
                 &scroll_held
             ),
-            Some(CorrectorAction::Post(25))
+            Some(CorrectorAction::Post(100))
         );
+    }
+
+    #[test]
+    fn set_excluded_processes_resets_global_cache() {
+        let _guard = exclusion::GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        exclusion::reset_global_cache();
+        let mut requested = false;
+        assert!(!exclusion::hook_excluded(0x55, 77, |_, _| {
+            requested = true;
+        }));
+        assert!(requested);
+
+        set_excluded_processes(&["Game.EXE".to_string()]);
+        let snapshot = exclusion::cache_snapshot();
+        assert_eq!(
+            (snapshot.0, snapshot.1, snapshot.2),
+            (0, 0, false),
+            "reload обязан сбросить HWND/PID/excluded"
+        );
+
+        exclusion::reset_global_cache();
+        set_excluded_processes(&[]);
     }
 
     #[test]

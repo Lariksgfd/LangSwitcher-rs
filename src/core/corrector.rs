@@ -32,12 +32,12 @@ pub struct CorrectorTimings {
 impl From<&CorrectorConfig> for CorrectorTimings {
     fn from(config: &CorrectorConfig) -> Self {
         Self {
-            selection_retries: config.selection_retries,
-            poll_attempts: config.poll_attempts,
-            poll_ms: config.poll_ms,
-            selection_delay_ms: config.selection_delay_ms,
-            key_delay_ms: config.key_delay_ms,
-            paste_delay_ms: config.paste_delay_ms,
+            selection_retries: config.selection_retries.clamp(0, 10) as u32,
+            poll_attempts: config.poll_attempts.clamp(1, 100) as u32,
+            poll_ms: config.poll_ms.clamp(5, 200) as u64,
+            selection_delay_ms: config.selection_delay_ms.clamp(5, 500) as u64,
+            key_delay_ms: config.key_delay_ms.clamp(0, 200) as u64,
+            paste_delay_ms: config.paste_delay_ms.clamp(50, 2000) as u64,
         }
     }
 }
