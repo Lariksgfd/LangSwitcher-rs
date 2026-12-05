@@ -105,6 +105,15 @@ fn main() {
             });
             code
         }
+        cli::Action::HookTestPassive => {
+            let code = hooktest::run_passive();
+            cli::print_line(if code == 0 {
+                "hooktest passive PASS"
+            } else {
+                "hooktest passive FAIL"
+            });
+            code
+        }
         cli::Action::Run => {
             enable_dpi_awareness();
             app::run(Config::default_path())

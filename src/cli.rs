@@ -24,6 +24,7 @@ pub enum Action {
     Uninstall,
     Selftest,
     HookTest,
+    HookTestPassive,
 }
 
 /// Неизвестный аргумент командной строки.
@@ -69,7 +70,19 @@ where
         "--install" => Action::Install,
         "--uninstall" => Action::Uninstall,
         "--selftest" => Action::Selftest,
-        "--hooktest" => Action::HookTest,
+        "--hooktest" => match args.next() {
+            None => Action::HookTest,
+            Some(extra) => {
+                let extra_value = extra.as_ref().to_string_lossy();
+                if extra_value.eq_ignore_ascii_case("--passive") {
+                    Action::HookTestPassive
+                } else {
+                    return Err(CliError {
+                        arg: extra_value.into_owned(),
+                    });
+                }
+            }
+        },
         _ => {
             return Err(CliError {
                 arg: value.into_owned(),
@@ -105,7 +118,8 @@ pub fn usage() -> String {
          {BINARY_NAME} --uninstall   убрать из автозагрузки\n  \
          {BINARY_NAME} --dump-maps   выгрузить карты раскладок в лог\n  \
          {BINARY_NAME} --selftest    проверить индикатор и раскладки без хука\n  \
-         {BINARY_NAME} --hooktest    интеграционный тест хука (требует фокус)"
+         {BINARY_NAME} --hooktest    интеграционный тест хука (видимое окно)\n  \
+         {BINARY_NAME} --hooktest --passive  тихий тест без окна, фокуса и смены раскладки"
     )
 }
 
@@ -222,6 +236,31 @@ mod tests {
     }
 
     #[test]
+    fn hooktest_passive_is_recognized() {
+        assert_eq!(
+            parse_args(["LangSwitcher.exe", "--hooktest", "--passive"]).unwrap(),
+            Action::HookTestPassive
+        );
+        assert_eq!(
+            parse_args(["LangSwitcher.exe", "--HOOKTEST", "--PASSIVE"]).unwrap(),
+            Action::HookTestPassive
+        );
+    }
+
+    #[test]
+    fn hooktest_rejects_unknown_second_argument() {
+        let error = parse_args(["LangSwitcher.exe", "--hooktest", "--wat"]).unwrap_err();
+        assert_eq!(error.arg(), "--wat");
+    }
+
+    #[test]
+    fn hooktest_passive_rejects_third_argument() {
+        let error =
+            parse_args(["LangSwitcher.exe", "--hooktest", "--passive", "--version"]).unwrap_err();
+        assert_eq!(error.arg(), "--version");
+    }
+
+    #[test]
     fn extra_argument_is_rejected() {
         let error = parse_args(["LangSwitcher.exe", "--version", "--help"]).unwrap_err();
         assert_eq!(error.arg(), "--help");
@@ -238,5 +277,7 @@ mod tests {
         assert!(text.contains("--reload"));
         assert!(text.contains("--install"));
         assert!(text.contains("--selftest"));
+        assert!(text.contains("--hooktest"));
+        assert!(text.contains("--passive"));
     }
 }
