@@ -1,18 +1,25 @@
 //! Надёжная активация тестовых окон для `--hooktest`/`--correcttest`.
 //!
-//! Windows не даёт фоновому процессу забрать foreground обычным
-//! `SetForegroundWindow`. Здесь используется `AttachThreadInput` к текущему
-//! foreground и владельцу тестового окна; вложение снимается guard'ом даже
-//! при раннем выходе или панике.
+//! Windows foreground-lock не даёт фоновому процессу забрать foreground
+//! обычным `SetForegroundWindow`. Для тестов используется классический трюк:
+//! инжект `VK_MENU` (Alt) down, затем `SetForegroundWindow` и обязательный
+//! Alt up через RAII-guard. `AttachThreadInput` к текущему foreground и
+//! владельцу окна дополнительно помогает фокусу. Всё это только тестовая
+//! обвязка; в боевом коде (`app.rs`) модуль не используется.
 //!
-//! В боевом коде (`app.rs`) этот модуль не используется.
+//! Полный `--hooktest` всё равно нельзя запускать, когда в foreground игра
+//! в exclusive-fullscreen: Alt-трюк и смена фокуса там нежелательны.
 
+use std::mem::size_of;
 use std::thread;
 use std::time::Duration;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    SetActiveWindow, SetFocus, VK_MENU,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo,
     GetWindowThreadProcessId, SW_SHOW, SetForegroundWindow, ShowWindow,
@@ -63,6 +70,52 @@ fn attach_threads(threads: Vec<u32>) -> DetachGuard<impl FnMut(u32)> {
     DetachGuard::new(attached, move |thread| unsafe {
         let _ = AttachThreadInput(current, thread, false);
     })
+}
+
+/// Alt down/up вокруг `SetForegroundWindow`: RAII гарантирует keyup.
+struct AltUnlock<F: FnMut(bool) -> bool> {
+    send: F,
+    down_sent: bool,
+}
+
+impl<F: FnMut(bool) -> bool> AltUnlock<F> {
+    fn inject(mut send: F) -> Self {
+        let down_sent = send(true);
+        Self { send, down_sent }
+    }
+
+    fn release(&mut self) {
+        if self.down_sent {
+            let _ = (self.send)(false);
+            self.down_sent = false;
+        }
+    }
+}
+
+impl<F: FnMut(bool) -> bool> Drop for AltUnlock<F> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn send_alt(down: bool) -> bool {
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_MENU,
+                wScan: 0,
+                dwFlags: if down {
+                    KEYBD_EVENT_FLAGS(0)
+                } else {
+                    KEYEVENTF_KEYUP
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
 }
 
 /// Ожидание с инъектируемыми часами/сном: тестируется без Win32 и реального
@@ -122,6 +175,9 @@ fn activate_once(target: HWND, focus: Option<HWND>) -> bool {
     if target.is_invalid() {
         return false;
     }
+    if is_active(target, focus) {
+        return true;
+    }
 
     let foreground = unsafe { GetForegroundWindow() };
     let mut foreground_thread = 0u32;
@@ -139,6 +195,8 @@ fn activate_once(target: HWND, focus: Option<HWND>) -> bool {
     let threads = attachment_targets(current, &[foreground_thread, target_thread]);
     let _guard = attach_threads(threads);
 
+    // Alt down снимает foreground-lock; keyup обязателен даже при ошибке.
+    let mut unlock = AltUnlock::inject(send_alt);
     unsafe {
         let _ = ShowWindow(target, SW_SHOW);
         let _ = BringWindowToTop(target);
@@ -146,6 +204,7 @@ fn activate_once(target: HWND, focus: Option<HWND>) -> bool {
         let _ = SetActiveWindow(target);
         let _ = SetFocus(Some(focus.unwrap_or(target)));
     }
+    unlock.release();
     is_active(target, focus)
 }
 
@@ -203,6 +262,43 @@ mod tests {
         );
         assert!(ok);
         assert_eq!(sleeps.get(), 2);
+    }
+
+    #[test]
+    fn alt_unlock_releases_on_drop_after_failed_attempt() {
+        let calls = RefCell::new(Vec::new());
+        {
+            let _unlock = AltUnlock::inject(|down| {
+                calls.borrow_mut().push(down);
+                true
+            });
+        }
+        assert_eq!(*calls.borrow(), vec![true, false]);
+    }
+
+    #[test]
+    fn alt_unlock_release_is_idempotent() {
+        let calls = RefCell::new(Vec::new());
+        let mut unlock = AltUnlock::inject(|down| {
+            calls.borrow_mut().push(down);
+            true
+        });
+        unlock.release();
+        unlock.release();
+        drop(unlock);
+        assert_eq!(*calls.borrow(), vec![true, false]);
+    }
+
+    #[test]
+    fn alt_unlock_does_not_release_when_down_failed() {
+        let calls = RefCell::new(Vec::new());
+        {
+            let _unlock = AltUnlock::inject(|down| {
+                calls.borrow_mut().push(down);
+                false
+            });
+        }
+        assert_eq!(*calls.borrow(), vec![true]);
     }
 
     #[test]

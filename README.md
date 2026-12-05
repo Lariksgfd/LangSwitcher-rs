@@ -53,7 +53,8 @@ LangSwitcher --correcttest тест автозамены с edit-контрол�
 запускать его вручную при готовности, а не в фоне. `--correcttest` тоже
 инвазивный: создаёт edit-окно, меняет фокус/раскладку и временно подменяет
 буфер, затем восстанавливает исходный. `--correcttest` перед каждым
-сценарием заново активирует окно и EDIT через `AttachThreadInput` и ждёт
+сценарием заново активирует окно и EDIT через `AttachThreadInput` +
+Alt-down/up разблокировку foreground и ждёт
 `GetGUIThreadInfo().hwndFocus == edit` до 3 с; первый прогон не стартует на
 окне без реального фокуса. `--dump-maps` и `--selftest` принудительно пишут
 лог на уровне Info, даже если в конфиге `logging.level = "warn"`; сам конфиг
@@ -188,7 +189,10 @@ Win+Space и не трогает автозамену; `--quit`/`--reload` пр�
   целевая игра/окно не в фокусе. Перед SendInput тест через
   `AttachThreadInput` забирает foreground и ждёт `GetForegroundWindow() ==
   test_window` до 3 с (шаг 30 мс); `AttachThreadInput` снимается guard'ом.
-  Если активация не удалась — FAIL без SendInput.
+  Для обхода foreground-lock перед `SetForegroundWindow` инжектится Alt down,
+  Alt up отпускается RAII-guard'ом даже при неудаче. Если активация не
+  удалась — FAIL без SendInput. Полный hooktest не запускать, когда в
+  foreground игра в exclusive-fullscreen.
 - `--hooktest --passive` — тихий режим: не создаёт и не показывает тестовое
   окно, не вызывает `SetForegroundWindow`/`ShowWindow(SW_SHOW)`, не показывает
   индикатор, не играет звук и не применяет раскладку. Реально шлёт
