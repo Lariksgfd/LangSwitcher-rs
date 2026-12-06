@@ -74,7 +74,7 @@ pub fn run() -> i32 {
     }
 
     indicator.hide();
-    let hide_deadline = Instant::now() + Duration::from_millis(400);
+    let hide_deadline = Instant::now() + Duration::from_millis(600);
     while indicator.is_visible() && Instant::now() < hide_deadline {
         pump_pending();
         thread::sleep(Duration::from_millis(10));
