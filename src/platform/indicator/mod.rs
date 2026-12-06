@@ -16,8 +16,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, EndPaint, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
-    HBRUSH, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, UpdateWindow,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject, EndPaint, FW_MEDIUM, HBRUSH, HFONT, HGDIOBJ,
+    InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -43,39 +43,12 @@ const INDICATOR_CLASS: PCWSTR = w!("LangSwitcherIndicator");
 const INDICATOR_TITLE: PCWSTR = w!("LangSwitcher");
 const TIMER_HIDE: usize = 1;
 const TIMER_FALLBACK_HIDE: usize = 2;
-const TIMER_ANIM: usize = 3;
 const FALLBACK_HIDE_MS: u32 = 2000;
-const ANIM_INTERVAL_MS: u32 = 16;
-const FADE_IN_MS: u32 = 85;
-const FADE_OUT_MS: u32 = 110;
-const BASE_WIDTH: f64 = 212.0;
-const BASE_PADDING: f64 = 10.0;
-const BASE_ROW: f64 = 36.0;
-const BASE_ROW_GAP: f64 = 4.0;
-const BASE_RADIUS: f64 = 8.0;
-const BASE_BADGE_RADIUS: f64 = 5.0;
-const BASE_BAR_INSET: f64 = 8.0;
-const BASE_BAR_WIDTH: f64 = 3.0;
-const BASE_BAR_HEIGHT: f64 = 16.0;
-const BASE_BADGE_OFFSET: f64 = 18.0;
-const BASE_BADGE_WIDTH: f64 = 34.0;
-const BASE_BADGE_HEIGHT: f64 = 22.0;
-const BASE_NAME_OFFSET: f64 = 62.0;
-const BASE_CODE_FONT: f64 = 12.0;
-const BASE_NAME_FONT: f64 = 14.0;
-
-/// Вычисляет текущую прозрачность с кубическим ease-out и признак завершения.
-pub fn anim_alpha(from: u8, to: u8, elapsed_ms: u32, duration_ms: u32) -> (u8, bool) {
-    if duration_ms == 0 || elapsed_ms >= duration_ms {
-        return (to, true);
-    }
-    let t = (elapsed_ms as f64 / duration_ms as f64).clamp(0.0, 1.0);
-    let eased = 1.0 - (1.0 - t).powi(3);
-    let value = (from as f64 + (to as f64 - from as f64) * eased)
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    (value, false)
-}
+const BASE_WIDTH: f64 = 140.0;
+const BASE_ROW: f64 = 28.0;
+const BASE_PADDING: f64 = 8.0;
+const BASE_RADIUS: f64 = 6.0;
+const BASE_FONT: f64 = 15.0;
 
 /// Обычное скрытие: не раньше `min_visible_ms`, даже если `hide_delay_ms` меньше.
 fn normal_hide_delay(config: &IndicatorConfig) -> u32 {
@@ -97,18 +70,8 @@ pub struct Metrics {
     pub height: i32,
     pub padding: i32,
     pub row_height: i32,
-    pub row_gap: i32,
     pub radius: i32,
-    pub badge_radius: i32,
-    pub bar_inset: i32,
-    pub bar_width: i32,
-    pub bar_height: i32,
-    pub badge_offset: i32,
-    pub badge_width: i32,
-    pub badge_height: i32,
-    pub name_offset: i32,
-    pub code_font_height: i32,
-    pub name_font_height: i32,
+    pub font_height: i32,
 }
 
 impl Metrics {
@@ -117,25 +80,14 @@ impl Metrics {
         let scale = scale.clamp(0.5, 4.0);
         let padding = (BASE_PADDING * scale).round() as i32;
         let row_height = (BASE_ROW * scale).round() as i32;
-        let row_gap = (BASE_ROW_GAP * scale).round() as i32;
         let rows = count.max(1) as i32;
         Self {
             width: (BASE_WIDTH * scale).round() as i32,
-            height: padding * 2 + row_height * rows + row_gap * (rows - 1),
+            height: padding * 2 + row_height * rows,
             padding,
             row_height,
-            row_gap,
             radius: (BASE_RADIUS * scale).round().max(1.0) as i32,
-            badge_radius: (BASE_BADGE_RADIUS * scale).round().max(1.0) as i32,
-            bar_inset: (BASE_BAR_INSET * scale).round() as i32,
-            bar_width: (BASE_BAR_WIDTH * scale).round().max(1.0) as i32,
-            bar_height: (BASE_BAR_HEIGHT * scale).round().max(1.0) as i32,
-            badge_offset: (BASE_BADGE_OFFSET * scale).round() as i32,
-            badge_width: (BASE_BADGE_WIDTH * scale).round().max(1.0) as i32,
-            badge_height: (BASE_BADGE_HEIGHT * scale).round().max(1.0) as i32,
-            name_offset: (BASE_NAME_OFFSET * scale).round() as i32,
-            code_font_height: -((BASE_CODE_FONT * scale).round() as i32),
-            name_font_height: -((BASE_NAME_FONT * scale).round() as i32),
+            font_height: -((BASE_FONT * scale).round() as i32),
         }
     }
 }
@@ -151,7 +103,6 @@ struct ShowPlan {
     placement: Placement,
     border_color: COLORREF,
     opacity: u8,
-    start_anim: bool,
     fallback_ms: u32,
     hide_ms: Option<u32>,
 }
@@ -164,20 +115,7 @@ struct RefreshPlan {
 enum HideAction {
     None,
     Delay(u32),
-    StartFadeOut,
     HideNow,
-}
-
-enum AnimState {
-    Idle,
-    FadingIn { started: Instant, from: u8, to: u8 },
-    FadingOut { started: Instant, from: u8 },
-}
-
-enum AnimStep {
-    Alpha { alpha: u8, stop_timer: bool },
-    HideDone,
-    StopTimer,
 }
 
 struct IndicatorState {
@@ -186,16 +124,12 @@ struct IndicatorState {
     highlight: Hkl,
     visible: bool,
     shown_at: Instant,
-    anim: AnimState,
-    current_alpha: u8,
     has_dwm_border: bool,
     theme: Theme,
     metrics: Metrics,
     bg: HBRUSH,
     frame: HBRUSH,
-    font_code: HFONT,
-    font_name_active: HFONT,
-    font_name_muted: HFONT,
+    font: HFONT,
 }
 
 impl IndicatorState {
@@ -208,15 +142,11 @@ impl IndicatorState {
             highlight: Hkl::NONE,
             visible: false,
             shown_at: Instant::now(),
-            anim: AnimState::Idle,
-            current_alpha: 0,
             has_dwm_border: false,
             metrics: Metrics::for_layouts(1, 1.0),
             bg: HBRUSH(ptr::null_mut()),
             frame: HBRUSH(ptr::null_mut()),
-            font_code: HFONT(ptr::null_mut()),
-            font_name_active: HFONT(ptr::null_mut()),
-            font_name_muted: HFONT(ptr::null_mut()),
+            font: HFONT(ptr::null_mut()),
         }
     }
 
@@ -227,34 +157,15 @@ impl IndicatorState {
             return None;
         }
 
-        let was_visible = self.visible;
         self.highlight = highlight;
         self.refresh_resources();
-        let now = Instant::now();
         self.visible = true;
-        self.shown_at = now;
-
-        let target_opacity = self.config.opacity_u8();
-        let (opacity, start_anim) = if !was_visible {
-            let start = 24u8.min(target_opacity);
-            self.anim = AnimState::FadingIn {
-                started: now,
-                from: start,
-                to: target_opacity,
-            };
-            self.current_alpha = start;
-            (start, start != target_opacity)
-        } else {
-            self.anim = AnimState::Idle;
-            self.current_alpha = target_opacity;
-            (target_opacity, false)
-        };
+        self.shown_at = Instant::now();
 
         Some(ShowPlan {
             placement: self.placement(),
             border_color: self.theme.frame,
-            opacity,
-            start_anim,
+            opacity: self.config.opacity_u8(),
             fallback_ms: fallback_hide_delay(&self.config),
             hide_ms: (!hook::win_down()).then(|| normal_hide_delay(&self.config)),
         })
@@ -264,67 +175,21 @@ impl IndicatorState {
         if !self.visible {
             return HideAction::None;
         }
-        if matches!(self.anim, AnimState::FadingOut { .. }) {
-            return HideAction::None;
-        }
 
         let elapsed = self.shown_at.elapsed().as_millis() as u32;
         let min_visible_ms = self.config.min_visible_ms_u32();
         if elapsed < min_visible_ms {
             HideAction::Delay((min_visible_ms - elapsed).max(1))
-        } else if self.current_alpha == 0 {
+        } else {
             self.visible = false;
             self.highlight = Hkl::NONE;
-            self.anim = AnimState::Idle;
             HideAction::HideNow
-        } else {
-            self.anim = AnimState::FadingOut {
-                started: Instant::now(),
-                from: self.current_alpha,
-            };
-            HideAction::StartFadeOut
         }
     }
 
     fn prepare_hide_now(&mut self) {
         self.visible = false;
         self.highlight = Hkl::NONE;
-        self.anim = AnimState::Idle;
-        self.current_alpha = 0;
-    }
-
-    fn step_anim(&mut self) -> AnimStep {
-        match self.anim {
-            AnimState::Idle => AnimStep::StopTimer,
-            AnimState::FadingIn { started, from, to } => {
-                let elapsed = started.elapsed().as_millis() as u32;
-                let (alpha, finished) = anim_alpha(from, to, elapsed, FADE_IN_MS);
-                self.current_alpha = alpha;
-                if finished {
-                    self.anim = AnimState::Idle;
-                }
-                AnimStep::Alpha {
-                    alpha,
-                    stop_timer: finished,
-                }
-            }
-            AnimState::FadingOut { started, from } => {
-                let elapsed = started.elapsed().as_millis() as u32;
-                let (alpha, finished) = anim_alpha(from, 0, elapsed, FADE_OUT_MS);
-                self.current_alpha = alpha;
-                if finished {
-                    self.anim = AnimState::Idle;
-                    self.visible = false;
-                    self.highlight = Hkl::NONE;
-                    AnimStep::HideDone
-                } else {
-                    AnimStep::Alpha {
-                        alpha,
-                        stop_timer: false,
-                    }
-                }
-            }
-        }
     }
 
     fn prepare_refresh(&mut self) -> Option<RefreshPlan> {
@@ -350,9 +215,7 @@ impl IndicatorState {
             highlight: self.highlight,
             theme: &self.theme,
             metrics: &self.metrics,
-            font_code: self.font_code,
-            font_name_active: self.font_name_active,
-            font_name_muted: self.font_name_muted,
+            font: self.font,
             bg: self.bg,
             frame: self.frame,
             draw_fallback_frame: !self.has_dwm_border,
@@ -369,9 +232,27 @@ impl IndicatorState {
 
         self.bg = unsafe { CreateSolidBrush(self.theme.bg) };
         self.frame = unsafe { CreateSolidBrush(self.theme.frame) };
-        self.font_code = create_ui_font(self.metrics.code_font_height, FW_SEMIBOLD.0 as i32);
-        self.font_name_active = create_ui_font(self.metrics.name_font_height, FW_MEDIUM.0 as i32);
-        self.font_name_muted = create_ui_font(self.metrics.name_font_height, FW_NORMAL.0 as i32);
+        self.font = unsafe {
+            CreateFontW(
+                self.metrics.font_height,
+                0,
+                0,
+                0,
+                FW_MEDIUM.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                u32::from(DEFAULT_PITCH.0),
+                w!("Segoe UI"),
+            )
+        };
+        if self.font.0.is_null() {
+            log::warn!("индикатор: не удалось создать шрифт Segoe UI");
+        }
     }
 
     fn placement(&self) -> Placement {
@@ -398,44 +279,13 @@ impl IndicatorState {
             }
             self.frame = HBRUSH(ptr::null_mut());
         }
-        for font in [
-            &mut self.font_code,
-            &mut self.font_name_active,
-            &mut self.font_name_muted,
-        ] {
-            if !font.0.is_null() {
-                unsafe {
-                    let _ = DeleteObject(HGDIOBJ(font.0));
-                }
-                *font = HFONT(ptr::null_mut());
+        if !self.font.0.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.font.0));
             }
+            self.font = HFONT(ptr::null_mut());
         }
     }
-}
-
-fn create_ui_font(height: i32, weight: i32) -> HFONT {
-    let font = unsafe {
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            u32::from(DEFAULT_PITCH.0),
-            w!("Segoe UI"),
-        )
-    };
-    if font.0.is_null() {
-        log::warn!("индикатор: не удалось создать шрифт Segoe UI");
-    }
-    font
 }
 
 impl Drop for IndicatorState {
@@ -491,11 +341,6 @@ fn execute_hide_action(hwnd: HWND, action: HideAction) {
             let _ = KillTimer(Some(hwnd), TIMER_HIDE);
             let _ = SetTimer(Some(hwnd), TIMER_HIDE, remaining, None);
         },
-        HideAction::StartFadeOut => unsafe {
-            let _ = KillTimer(Some(hwnd), TIMER_HIDE);
-            let _ = KillTimer(Some(hwnd), TIMER_FALLBACK_HIDE);
-            let _ = SetTimer(Some(hwnd), TIMER_ANIM, ANIM_INTERVAL_MS, None);
-        },
         HideAction::HideNow => execute_hide_now(hwnd),
     }
 }
@@ -504,7 +349,6 @@ fn execute_hide_now(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_HIDE);
         let _ = KillTimer(Some(hwnd), TIMER_FALLBACK_HIDE);
-        let _ = KillTimer(Some(hwnd), TIMER_ANIM);
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
@@ -594,22 +438,7 @@ impl Indicator {
         let (opacity, plan) = {
             let mut state = self.state.borrow_mut();
             state.config = config.indicator.clone();
-            let opacity = if state.visible {
-                let target = state.config.opacity_u8();
-                match &mut state.anim {
-                    AnimState::Idle => {
-                        state.current_alpha = target;
-                        Some(target)
-                    }
-                    AnimState::FadingIn { to, .. } => {
-                        *to = target;
-                        None
-                    }
-                    AnimState::FadingOut { .. } => None,
-                }
-            } else {
-                None
-            };
+            let opacity = state.visible.then(|| state.config.opacity_u8());
             let plan = state.prepare_refresh();
             (opacity, plan)
         };
@@ -649,11 +478,6 @@ impl Indicator {
             let _ = SetTimer(Some(self.hwnd), TIMER_FALLBACK_HIDE, plan.fallback_ms, None);
             if let Some(hide_ms) = plan.hide_ms {
                 let _ = SetTimer(Some(self.hwnd), TIMER_HIDE, hide_ms, None);
-            }
-            if plan.start_anim {
-                let _ = SetTimer(Some(self.hwnd), TIMER_ANIM, ANIM_INTERVAL_MS, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
             }
         }
     }
@@ -778,27 +602,6 @@ unsafe extern "system" fn indicator_proc(
                     Err(_) => return LRESULT(0),
                 };
                 execute_hide_action(hwnd, action);
-            } else if wparam.0 == TIMER_ANIM {
-                let step = match cell.try_borrow_mut() {
-                    Ok(mut state) => state.step_anim(),
-                    Err(_) => return LRESULT(0),
-                };
-                match step {
-                    AnimStep::Alpha { alpha, stop_timer } => unsafe {
-                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-                        if stop_timer {
-                            let _ = KillTimer(Some(hwnd), TIMER_ANIM);
-                        }
-                    },
-                    AnimStep::HideDone => unsafe {
-                        let _ = KillTimer(Some(hwnd), TIMER_ANIM);
-                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
-                        let _ = ShowWindow(hwnd, SW_HIDE);
-                    },
-                    AnimStep::StopTimer => unsafe {
-                        let _ = KillTimer(Some(hwnd), TIMER_ANIM);
-                    },
-                }
             }
             LRESULT(0)
         }
@@ -849,33 +652,20 @@ mod tests {
     #[test]
     fn metrics_scale_with_dpi() {
         let at_100 = Metrics::for_layouts(3, 1.0);
-        assert_eq!(at_100.width, 212);
-        assert_eq!(at_100.height, 20 + 36 * 3 + 4 * 2);
-        assert_eq!(at_100.padding, 10);
-        assert_eq!(at_100.row_height, 36);
-        assert_eq!(at_100.row_gap, 4);
-        assert_eq!(at_100.radius, 8);
-        assert_eq!(at_100.badge_radius, 5);
-        assert_eq!(at_100.bar_inset, 8);
-        assert_eq!(at_100.bar_width, 3);
-        assert_eq!(at_100.bar_height, 16);
-        assert_eq!(at_100.badge_offset, 18);
-        assert_eq!(at_100.badge_width, 34);
-        assert_eq!(at_100.badge_height, 22);
-        assert_eq!(at_100.name_offset, 62);
-        assert_eq!(at_100.code_font_height, -12);
-        assert_eq!(at_100.name_font_height, -14);
+        assert_eq!(at_100.width, 140);
+        assert_eq!(at_100.height, 16 + 28 * 3);
+        assert_eq!(at_100.padding, 8);
+        assert_eq!(at_100.row_height, 28);
+        assert_eq!(at_100.radius, 6);
+        assert_eq!(at_100.font_height, -15);
 
         let at_150 = Metrics::for_layouts(3, 1.5);
-        assert_eq!(at_150.width, 318);
-        assert_eq!(at_150.height, 30 + 54 * 3 + 6 * 2);
-        assert_eq!(at_150.padding, 15);
-        assert_eq!(at_150.row_height, 54);
-        assert_eq!(at_150.row_gap, 6);
-        assert_eq!(at_150.radius, 12);
-        assert_eq!(at_150.badge_radius, 8);
-        assert_eq!(at_150.code_font_height, -18);
-        assert_eq!(at_150.name_font_height, -21);
+        assert_eq!(at_150.width, 210);
+        assert_eq!(at_150.height, 24 + 42 * 3);
+        assert_eq!(at_150.padding, 12);
+        assert_eq!(at_150.row_height, 42);
+        assert_eq!(at_150.radius, 9);
+        assert_eq!(at_150.font_height, -23);
     }
 
     #[test]
@@ -890,43 +680,18 @@ mod tests {
     #[test]
     fn metrics_scale_at_two_hundred_percent() {
         let metrics = Metrics::for_layouts(2, 2.0);
-        assert_eq!(metrics.width, 424);
-        assert_eq!(metrics.height, 40 + 72 * 2 + 8);
-        assert_eq!(metrics.padding, 20);
-        assert_eq!(metrics.row_height, 72);
-        assert_eq!(metrics.row_gap, 8);
-        assert_eq!(metrics.radius, 16);
-        assert_eq!(metrics.code_font_height, -24);
-        assert_eq!(metrics.name_font_height, -28);
+        assert_eq!(metrics.width, 280);
+        assert_eq!(metrics.height, 32 + 56 * 2);
+        assert_eq!(metrics.padding, 16);
+        assert_eq!(metrics.row_height, 56);
+        assert_eq!(metrics.radius, 12);
+        assert_eq!(metrics.font_height, -30);
     }
 
     #[test]
     fn metrics_keep_at_least_one_row() {
         let metrics = Metrics::for_layouts(0, 1.0);
-        assert_eq!(metrics.height, 20 + 36);
-    }
-
-    #[test]
-    fn anim_alpha_interpolates_cubic_ease_out() {
-        let (start, done_start) = anim_alpha(24, 240, 0, 85);
-        assert_eq!(start, 24);
-        assert!(!done_start);
-
-        let (mid, done_mid) = anim_alpha(24, 240, 42, 85);
-        assert!(mid > 132 && mid < 240);
-        assert!(!done_mid);
-
-        let (end, done_end) = anim_alpha(24, 240, 85, 85);
-        assert_eq!(end, 240);
-        assert!(done_end);
-
-        let (fade_out_end, done_out) = anim_alpha(240, 0, 200, 110);
-        assert_eq!(fade_out_end, 0);
-        assert!(done_out);
-
-        let (instant, done_instant) = anim_alpha(24, 240, 0, 0);
-        assert_eq!(instant, 240);
-        assert!(done_instant);
+        assert_eq!(metrics.height, 16 + 28);
     }
 
     #[test]

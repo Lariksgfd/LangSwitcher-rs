@@ -1,32 +1,27 @@
 //! Тема, акцент и подписи языков для индикатора.
 
 use windows::Win32::Foundation::{COLORREF, ERROR_SUCCESS};
-use windows::Win32::Globalization::{
-    GetLocaleInfoW, LOCALE_SISO639LANGNAME2, LOCALE_SNATIVELANGNAME,
-};
+use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME2};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::{PCWSTR, w};
 
 use crate::config::{LanguageCode, ThemeMode};
 use crate::core::lang::{Hkl, Lang, lang_of};
 
-const DEFAULT_ACCENT_DARK: COLORREF = COLORREF(0x00F5_F4F4); // #F4F4F5
-const DEFAULT_ACCENT_LIGHT: COLORREF = COLORREF(0x001B_1818); // #18181B
+const DEFAULT_ACCENT_DARK: COLORREF = COLORREF(0x0040_3735); // #353740
+const DEFAULT_ACCENT_LIGHT: COLORREF = COLORREF(0x00E6_DFDF); // #DFDFE6
+const ACTIVE_TEXT_LIGHT: COLORREF = COLORREF(0x00FF_FFFF); // #FFFFFF
+const ACTIVE_TEXT_DARK: COLORREF = COLORREF(0x001C_1A1A); // #1A1A1C
 
-/// Цвета индикатора в формате GDI `COLORREF` (0x00BBGGRR) и GDI+ ARGB.
+/// Цвета индикатора в формате GDI `COLORREF` (0x00BBGGRR).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     pub light: bool,
     pub bg: COLORREF,
     pub frame: COLORREF,
     pub text: COLORREF,
-    pub text_muted: COLORREF,
-    pub badge_text_active: COLORREF,
-    pub badge_text_muted: COLORREF,
+    pub active_text: COLORREF,
     pub accent: COLORREF,
-    pub active_bg_argb: u32,
-    pub active_border_argb: u32,
-    pub badge_active_bg_argb: u32,
 }
 
 impl Theme {
@@ -57,33 +52,29 @@ impl Theme {
 
     /// Собирает палитру без обращения к системе (для тестов и фолбэка).
     pub fn from_parts(light: bool, accent: COLORREF) -> Self {
+        let active_text = if is_light_color(accent) {
+            ACTIVE_TEXT_DARK
+        } else {
+            ACTIVE_TEXT_LIGHT
+        };
+
         if light {
             Self {
                 light,
-                bg: COLORREF(0x00FC_FAFA),
-                frame: COLORREF(0x00E4_DCDC),
-                text: COLORREF(0x0018_1414),
-                text_muted: COLORREF(0x0082_7676),
-                badge_text_active: COLORREF(0x0018_1414),
-                badge_text_muted: COLORREF(0x0098_8C8C),
+                bg: COLORREF(0x00F7_F5F5),
+                frame: COLORREF(0x00DA_D4D4),
+                text: COLORREF(0x0076_6E6E),
+                active_text,
                 accent,
-                active_bg_argb: 0xFFEC_ECF2,
-                active_border_argb: 0xFFD4_D4DE,
-                badge_active_bg_argb: 0xFFE0_E0E8,
             }
         } else {
             Self {
                 light,
-                bg: COLORREF(0x001B_1818),
-                frame: COLORREF(0x0036_3030),
-                text: COLORREF(0x00F6_F4F4),
-                text_muted: COLORREF(0x0098_8E8E),
-                badge_text_active: COLORREF(0x00FF_FFFF),
-                badge_text_muted: COLORREF(0x0078_6E6E),
+                bg: COLORREF(0x001E_1E1E),
+                frame: COLORREF(0x0038_3434),
+                text: COLORREF(0x00A2_9A9A),
+                active_text,
                 accent,
-                active_bg_argb: 0xFF27_272D,
-                active_border_argb: 0xFF3E_3E48,
-                badge_active_bg_argb: 0xFF35_353E,
             }
         }
     }
@@ -96,6 +87,15 @@ impl Theme {
         let b = (value >> 16) & 0xFF;
         0xFF00_0000 | (r << 16) | (g << 8) | b
     }
+}
+
+fn is_light_color(color: COLORREF) -> bool {
+    let r = color.0 & 0xFF;
+    let g = (color.0 >> 8) & 0xFF;
+    let b = (color.0 >> 16) & 0xFF;
+    // Перцептивная яркость BT.601: белый текст остаётся на тёмных и насыщенных
+    // акцентах (включая #FF5500), а на светлых плашках переключается на тёмный.
+    r * 299 + g * 587 + b * 114 >= 150_000
 }
 
 /// Разбирает `#RRGGBB`.
@@ -131,40 +131,6 @@ pub fn language_code(hkl: Hkl, mode: LanguageCode) -> String {
         },
         Lang::Other => locale_code(hkl).unwrap_or_else(|| "??".to_string()),
     }
-}
-
-/// Читаемое название языка для HUD-карточки.
-pub fn language_name(hkl: Hkl) -> String {
-    match lang_of(hkl) {
-        Lang::En => "English".to_string(),
-        Lang::Ru => "Русский".to_string(),
-        Lang::Uk => "Українська".to_string(),
-        Lang::Other => native_locale_name(hkl)
-            .or_else(|| locale_code(hkl))
-            .unwrap_or_else(|| "Other".to_string()),
-    }
-}
-
-fn native_locale_name(hkl: Hkl) -> Option<String> {
-    let mut buffer = [0u16; 64];
-    let len = unsafe {
-        GetLocaleInfoW(
-            u32::from(hkl.lang_id()),
-            LOCALE_SNATIVELANGNAME,
-            Some(&mut buffer),
-        )
-    };
-    if len <= 1 {
-        return None;
-    }
-
-    let raw = String::from_utf16_lossy(&buffer[..(len as usize - 1)]);
-    let trimmed = raw.trim();
-    let mut chars = trimmed.chars();
-    let first = chars.next()?;
-    let mut result = first.to_uppercase().collect::<String>();
-    result.push_str(chars.as_str());
-    (!result.is_empty()).then_some(result)
 }
 
 fn locale_code(hkl: Hkl) -> Option<String> {
@@ -238,21 +204,46 @@ mod tests {
         assert!(light.light);
         assert!(!dark.light);
         assert_ne!(light.bg, dark.bg);
+        assert_ne!(light.frame, dark.frame);
         assert_ne!(light.text, dark.text);
-        assert_ne!(light.active_bg_argb, dark.active_bg_argb);
+        assert_ne!(light.accent, dark.accent);
+        assert_ne!(light.active_text, dark.active_text);
     }
 
     #[test]
-    fn default_dark_theme_uses_monochrome_accent_instead_of_windows_blue() {
+    fn default_themes_use_graphite_palette_instead_of_windows_blue() {
+        let windows_blue = COLORREF(0x00D4_7800);
+
         let dark = Theme::load(ThemeMode::Dark, "");
-        assert_eq!(dark.accent, COLORREF(0x00F5_F4F4));
-        assert_ne!(dark.accent, COLORREF(0x00D4_7800));
+        assert_eq!(dark.bg, COLORREF(0x001E_1E1E));
+        assert_eq!(dark.frame, COLORREF(0x0038_3434));
+        assert_eq!(dark.text, COLORREF(0x00A2_9A9A));
+        assert_eq!(dark.accent, COLORREF(0x0040_3735));
+        assert_eq!(dark.active_text, COLORREF(0x00FF_FFFF));
+        assert_ne!(dark.accent, windows_blue);
+
+        let light = Theme::load(ThemeMode::Light, "");
+        assert_eq!(light.bg, COLORREF(0x00F7_F5F5));
+        assert_eq!(light.frame, COLORREF(0x00DA_D4D4));
+        assert_eq!(light.text, COLORREF(0x0076_6E6E));
+        assert_eq!(light.accent, COLORREF(0x00E6_DFDF));
+        assert_eq!(light.active_text, COLORREF(0x001C_1A1A));
+        assert_ne!(light.accent, windows_blue);
     }
 
     #[test]
-    fn accent_override_replaces_default_accent() {
+    fn accent_override_replaces_default_accent_and_keeps_contrast() {
         let dark = Theme::load(ThemeMode::Dark, "#FF5500");
         assert_eq!(dark.accent, COLORREF(0x0000_55FF));
+        assert_eq!(dark.active_text, COLORREF(0x00FF_FFFF));
+
+        let light = Theme::load(ThemeMode::Light, "#FF5500");
+        assert_eq!(light.accent, COLORREF(0x0000_55FF));
+        assert_eq!(light.active_text, COLORREF(0x00FF_FFFF));
+
+        let bright = Theme::load(ThemeMode::Dark, "#EAEAEA");
+        assert_eq!(bright.accent, COLORREF(0x00EA_EAEA));
+        assert_eq!(bright.active_text, COLORREF(0x001C_1A1A));
     }
 
     #[test]
@@ -264,18 +255,6 @@ mod tests {
         assert_eq!(language_code(ru, LanguageCode::Ua), "RU");
         assert_eq!(language_code(uk, LanguageCode::Ua), "UA");
         assert_eq!(language_code(uk, LanguageCode::Uk), "UK");
-    }
-
-    #[test]
-    fn language_names_return_human_labels() {
-        let en = Hkl::new(0x0409_0409);
-        let ru = Hkl::new(0x0419_0419);
-        let uk = Hkl::new(0x0422_0422);
-        let de = Hkl::new(0x0407_0407);
-        assert_eq!(language_name(en), "English");
-        assert_eq!(language_name(ru), "Русский");
-        assert_eq!(language_name(uk), "Українська");
-        assert!(!language_name(de).is_empty());
     }
 
     #[test]
