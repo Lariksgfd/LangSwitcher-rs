@@ -107,8 +107,6 @@ fn run_inner(config_path: &Path) -> Result<(), AppError> {
         hook: Some(hook),
         foreground_events,
         tray,
-        original_foreground,
-        original_layout,
         corrector: WorkerControl::new(),
         _gdiplus: gdiplus,
     });
@@ -128,8 +126,6 @@ struct App {
     hook: Option<Hook>,
     foreground_events: Option<ForegroundEvents>,
     tray: Option<Tray>,
-    original_foreground: HWND,
-    original_layout: Hkl,
     corrector: WorkerControl,
     /// Держит GDI+ живым дольше индикатора (поле объявлено последним).
     _gdiplus: GdiPlus,
@@ -162,6 +158,14 @@ impl App {
         log::info!("switch: {}", lang_of(target).label());
         if !layout_apply::request_layout(target, None) {
             log::warn!("switch: запрос раскладки не отправлен");
+        }
+        self.show_feedback(target);
+        hook::set_layouts(&collect_layouts());
+    }
+
+    fn show_feedback(&mut self, target: Hkl) {
+        if target.is_none() {
+            return;
         }
         self.indicator.show(target);
         if self.config.indicator.sound && self.config.indicator.volume_u8() > 0 {
@@ -197,6 +201,7 @@ impl App {
             layouts: collect_layouts(),
             default_cyrillic: self.config.corrector.default_cyrillic.into(),
             timings: CorrectorTimings::from(&self.config.corrector),
+            notify_hwnd: Some(self.controller.hwnd().0 as isize),
         };
 
         if !self.corrector.start(
@@ -212,6 +217,7 @@ impl App {
 
     fn reload_config(&mut self) {
         let config = Config::load_or_default(&self.config_path);
+        crate::core::convert::clear_layout_map_cache();
         self.indicator.set_config(&config);
 
         let layouts = collect_layouts();
@@ -262,7 +268,7 @@ impl App {
     }
 
     fn shutdown(&mut self) {
-        log::info!("shutdown: снятие хука и восстановление раскладки");
+        log::info!("shutdown: снятие хука");
         self.tray.take();
         self.foreground_events.take();
         self.hook.take();
@@ -271,47 +277,7 @@ impl App {
             log::warn!("shutdown: corrector worker не завершился");
         }
         layout_apply::wait_for_workers(Duration::from_millis(1000));
-        self.restore_original_layout();
         self.controller.set_handler(None, ptr::null_mut());
-    }
-
-    fn restore_original_layout(&mut self) {
-        let foreground = unsafe { GetForegroundWindow() };
-        if self.original_layout.is_none() || self.original_foreground.is_invalid() {
-            log::info!("restore: исходная раскладка неизвестна, пропуск");
-            return;
-        }
-        if foreground != self.original_foreground {
-            log::info!("restore: foreground изменился, пропуск");
-            return;
-        }
-
-        let current = layout_apply::layout_of_window(foreground);
-        if current == self.original_layout {
-            log::info!(
-                "restore: раскладка уже исходная ({} @ {})",
-                lang_of(self.original_layout).label(),
-                hkl_hex(self.original_layout)
-            );
-            return;
-        }
-
-        log::info!(
-            "restore: {} @ {} (сейчас {} @ {})",
-            lang_of(self.original_layout).label(),
-            hkl_hex(self.original_layout),
-            lang_of(current).label(),
-            hkl_hex(current)
-        );
-        if layout_apply::apply_layout_blocking(self.original_layout, Some(foreground)) {
-            log::info!(
-                "restore: {} @ {} ok",
-                lang_of(self.original_layout).label(),
-                hkl_hex(self.original_layout)
-            );
-        } else {
-            log::warn!("restore: не удалось вернуть раскладку");
-        }
     }
 }
 
@@ -322,6 +288,7 @@ fn handle_command(context: *mut c_void, command: Command) {
     let app = unsafe { &mut *context.cast::<App>() };
     match command {
         Command::Switch(target) => app.switch_to(target),
+        Command::ShowFeedback(target) => app.show_feedback(target),
         Command::Hide => app.indicator.hide(),
         Command::Correct { words } => app.start_correction(words),
         Command::ReloadConfig => app.reload_config(),
@@ -346,10 +313,6 @@ fn describe_layout(layout: Option<Hkl>) -> String {
         Some(layout) => format!("{}@0x{:X}", lang_of(layout).label(), layout.raw()),
         None => "нет".to_string(),
     }
-}
-
-fn hkl_hex(layout: Hkl) -> String {
-    format!("0x{:08X}", layout.raw() as usize)
 }
 
 fn describe_hwnd(hwnd: HWND) -> String {

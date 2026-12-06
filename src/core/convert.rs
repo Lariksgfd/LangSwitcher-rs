@@ -6,6 +6,7 @@
 //! вернул `-1`) пропускаются, а для базовых символов есть статический fallback.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::core::lang::{Hkl, Lang, lang_of};
 
@@ -148,7 +149,7 @@ pub fn build_layout_map(hkl: Hkl) -> LayoutMap {
                 flush_dead_key(win_hkl);
                 continue;
             }
-            if count == 0 {
+            if count <= 0 {
                 continue;
             }
 
@@ -191,6 +192,12 @@ fn flush_dead_key(win_hkl: windows::Win32::UI::Input::KeyboardAndMouse::HKL) {
     }
 }
 
+static LAYOUT_MAP_CACHE: OnceLock<Mutex<HashMap<isize, LayoutMap>>> = OnceLock::new();
+
+fn layout_map_cache() -> &'static Mutex<HashMap<isize, LayoutMap>> {
+    LAYOUT_MAP_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Строит карту в отдельном потоке: состояние dead keys не влияет на UI-поток.
 #[cfg(windows)]
 pub fn build_layout_map_isolated(hkl: Hkl) -> LayoutMap {
@@ -198,6 +205,34 @@ pub fn build_layout_map_isolated(hkl: Hkl) -> LayoutMap {
     std::thread::spawn(move || build_layout_map(hkl))
         .join()
         .unwrap_or_else(|_| LayoutMap::new(lang))
+}
+
+/// Возвращает карту раскладки из кэша или строит её изолированно при промахе.
+#[cfg(windows)]
+pub fn build_layout_map_cached(hkl: Hkl) -> LayoutMap {
+    let key = hkl.raw();
+    if let Some(cached) = layout_map_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return cached;
+    }
+
+    let map = build_layout_map_isolated(hkl);
+    let mut cache = layout_map_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    cache.entry(key).or_insert(map).clone()
+}
+
+/// Очищает кэш карт раскладок.
+pub fn clear_layout_map_cache() {
+    layout_map_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
 }
 
 /// Строки диагностики карт EN/RU/UA и контрольных конвертаций
@@ -590,5 +625,43 @@ mod tests {
         assert_eq!(convert_text("їіє", &uk, &en), "]s'");
         assert_eq!(convert_text(",", &uk, &en), "?");
         assert_eq!(convert_text("/", &uk, &en), "|");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cached_layout_map_hits_cache_and_clears() {
+        let layouts = crate::core::layouts::collect_layouts();
+        let Some(hkl) = layouts.en.or(layouts.ru).or(layouts.uk) else {
+            eprintln!("skip: no EN/RU/UA layout installed");
+            return;
+        };
+
+        clear_layout_map_cache();
+        assert!(
+            !layout_map_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&hkl.raw())
+        );
+
+        let first = build_layout_map_cached(hkl);
+        assert!(
+            layout_map_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&hkl.raw())
+        );
+
+        let second = build_layout_map_cached(hkl);
+        assert_eq!(first.lang(), second.lang());
+        assert_eq!(first.len(), second.len());
+
+        clear_layout_map_cache();
+        assert!(
+            layout_map_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
     }
 }

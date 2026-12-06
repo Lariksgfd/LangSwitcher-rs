@@ -12,8 +12,8 @@ use windows::core::PCWSTR;
 
 static CLICK_WAV: &[u8] = include_bytes!("../../assets/click.wav");
 
-/// Последний масштабированный буфер и его громкость.
-static SCALED: Mutex<Option<(u8, &'static [u8])>> = Mutex::new(None);
+/// Кэш масштабированных буферов по проценту громкости.
+static SCALED: Mutex<Vec<(u8, &'static [u8])>> = Mutex::new(Vec::new());
 
 /// Проигрывает клик асинхронно. Ошибка не критична для переключения.
 pub fn play_click(volume: u8) {
@@ -47,15 +47,16 @@ fn scaled_wav(volume: u8) -> Option<&'static [u8]> {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if let Some((cached_volume, bytes)) = *guard
-        && cached_volume == volume
+    if let Some(&(_, bytes)) = guard
+        .iter()
+        .find(|&&(cached_volume, _)| cached_volume == volume)
     {
         return Some(bytes);
     }
 
     let scaled = apply_gain(CLICK_WAV, volume)?;
     let leaked: &'static [u8] = Box::leak(scaled.into_boxed_slice());
-    *guard = Some((volume, leaked));
+    guard.push((volume, leaked));
     Some(leaked)
 }
 

@@ -13,8 +13,7 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
-    PostQuitMessage, RegisterClassW, SetWindowLongPtrW, WM_APP, WM_DESTROY, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    RegisterClassW, SetWindowLongPtrW, WM_APP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -28,6 +27,7 @@ pub const CONTROLLER_TITLE: PCWSTR = w!("LangSwitcherRust");
 
 pub const WM_APP_SWITCH: u32 = WM_APP + 1;
 pub const WM_APP_HIDE: u32 = WM_APP + 2;
+pub const WM_APP_SHOW: u32 = WM_APP + 3;
 pub const WM_APP_CORRECT: u32 = WM_APP + 4;
 pub const WM_APP_RELOAD: u32 = WM_APP + 5;
 pub const WM_APP_QUIT: u32 = WM_APP + 6;
@@ -40,6 +40,7 @@ pub const WM_APP_RESOLVE_PROCESS: u32 = WM_APP + 9;
 pub enum Command {
     Switch(Hkl),
     Hide,
+    ShowFeedback(Hkl),
     Correct { words: usize },
     ReloadConfig,
     Quit,
@@ -52,6 +53,7 @@ pub fn command_for_message(message: u32, wparam: usize, lparam: isize) -> Option
     match message {
         WM_APP_SWITCH => Some(Command::Switch(Hkl::new(wparam as isize))),
         WM_APP_HIDE => Some(Command::Hide),
+        WM_APP_SHOW => Some(Command::ShowFeedback(Hkl::new(wparam as isize))),
         WM_APP_CORRECT => Some(Command::Correct { words: wparam }),
         WM_APP_RELOAD => Some(Command::ReloadConfig),
         WM_APP_QUIT => Some(Command::Quit),
@@ -164,10 +166,6 @@ unsafe extern "system" fn controller_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message == WM_DESTROY {
-        unsafe { PostQuitMessage(0) };
-        return LRESULT(0);
-    }
     if message == WM_APP_TRAY {
         tray::handle_callback(hwnd, lparam);
         return LRESULT(0);
@@ -197,6 +195,7 @@ mod tests {
         let messages = [
             WM_APP_SWITCH,
             WM_APP_HIDE,
+            WM_APP_SHOW,
             WM_APP_CORRECT,
             WM_APP_RELOAD,
             WM_APP_QUIT,
@@ -224,6 +223,10 @@ mod tests {
             Some(Command::Switch(Hkl::new(0x0419_0419)))
         );
         assert_eq!(command_for_message(WM_APP_HIDE, 0, 0), Some(Command::Hide));
+        assert_eq!(
+            command_for_message(WM_APP_SHOW, 0x0409_0409, 0),
+            Some(Command::ShowFeedback(Hkl::new(0x0409_0409)))
+        );
         assert_eq!(
             command_for_message(WM_APP_CORRECT, 10, 0),
             Some(Command::Correct { words: 10 })

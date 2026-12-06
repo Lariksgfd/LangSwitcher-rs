@@ -58,6 +58,7 @@ unsafe extern "system" fn event_proc(
     _time: u32,
 ) {
     if event == EVENT_SYSTEM_FOREGROUND {
+        hook::clear_stale_corrector_held();
         hook::request_foreground_resolution();
     }
 }

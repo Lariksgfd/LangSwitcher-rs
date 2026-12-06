@@ -7,12 +7,11 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL,
     ES_AUTOVSCROLL, ES_MULTILINE, GetWindowTextW, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE,
-    PeekMessageW, RegisterClassW, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WNDCLASSW, WS_CHILD,
+    PeekMessageW, RegisterClassW, SC_KEYMENU, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_QUIT, WM_SYSCOMMAND, WNDCLASSW, WS_CHILD,
     WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
@@ -28,9 +27,6 @@ const TEST_CLASS: PCWSTR = w!("LangSwitcherCorrectTestTarget");
 const TEST_TITLE: PCWSTR = w!("LangSwitcher correcttest");
 const EM_SETSEL: u32 = 0x00B1;
 const CLIP_MARKER: &str = "LangSwitcher correcttest clipboard";
-const EN: Hkl = Hkl::new(0x0409_0409);
-const RU: Hkl = Hkl::new(0x0419_0419);
-const UK: Hkl = Hkl::new(0x0422_0422);
 
 struct Scenario {
     name: &'static str,
@@ -55,6 +51,12 @@ enum WaitOutcome {
 /// `0` — PASS, `1` — FAIL. Тест инвазивный: меняет фокус и буфер.
 pub fn run() -> i32 {
     log::info!("correcttest start");
+    let layouts = collect_layouts();
+    let (Some(en), Some(ru)) = (layouts.en, layouts.ru) else {
+        log::error!("correcttest: нужны EN и RU, иначе тест невозможен");
+        return 1;
+    };
+
     let original = match clipboard::snapshot() {
         Some(snapshot) => snapshot,
         None => {
@@ -80,43 +82,47 @@ pub fn run() -> i32 {
     let config = Config::default();
     let timings = CorrectorTimings::from(&config.corrector);
     let dib = test_dib();
-    let scenarios = [
+    let mut scenarios = vec![
         Scenario {
             name: "lower EN->RU",
-            layout: EN,
+            layout: en,
             text: "ghbdtn",
             expected: "привет",
             words: 1,
         },
         Scenario {
             name: "upper EN->RU",
-            layout: EN,
+            layout: en,
             text: "GHBDTN",
             expected: "ПРИВЕТ",
             words: 1,
         },
         Scenario {
             name: "symbols EN->RU",
-            layout: EN,
+            layout: en,
             text: "~@#&",
             expected: "Ё\"№?",
             words: 1,
         },
-        Scenario {
+    ];
+    if let Some(uk) = layouts.uk {
+        scenarios.push(Scenario {
             name: "UA EN->UA",
-            layout: UK,
+            layout: uk,
             text: "ghbdsn",
             expected: "привіт",
             words: 1,
-        },
-        Scenario {
-            name: "RU->EN",
-            layout: RU,
-            text: "привет",
-            expected: "ghbdtn",
-            words: 1,
-        },
-    ];
+        });
+    } else {
+        log::info!("correcttest UA EN->UA: SKIP (UA not installed)");
+    }
+    scenarios.push(Scenario {
+        name: "RU->EN",
+        layout: ru,
+        text: "привет",
+        expected: "ghbdtn",
+        words: 1,
+    });
 
     let mut fails = 0u32;
     let mut aborted = false;
@@ -133,7 +139,7 @@ pub fn run() -> i32 {
     }
 
     if !aborted {
-        match run_focus_cancel(&window, &dib, timings) {
+        match run_focus_cancel(&window, &dib, timings, en) {
             ScenarioResult::Pass => {}
             ScenarioResult::Fail => fails += 1,
             ScenarioResult::Hung => {
@@ -179,6 +185,14 @@ fn run_scenario(
     }
     window.set_text(scenario.text);
     window.caret_end();
+    pump_messages();
+    if window.text() != scenario.text {
+        log::error!(
+            "correcttest {}: не удалось установить текст edit",
+            scenario.name
+        );
+        return ScenarioResult::Fail;
+    }
     if !window.focus_edit() {
         log::error!(
             "correcttest {}: edit потерял фокус перед corrector",
@@ -204,6 +218,7 @@ fn run_scenario(
         layouts: collect_layouts(),
         default_cyrillic: crate::core::script::CyrillicDefault::Ru,
         timings,
+        notify_hwnd: None,
     };
 
     let cancel = Arc::new(AtomicBool::new(false));
@@ -251,12 +266,17 @@ fn run_scenario(
     }
 }
 
-fn run_focus_cancel(window: &TestWindow, dib: &[u8], timings: CorrectorTimings) -> ScenarioResult {
+fn run_focus_cancel(
+    window: &TestWindow,
+    dib: &[u8],
+    timings: CorrectorTimings,
+    en: Hkl,
+) -> ScenarioResult {
     if !window.focus_edit() {
         log::error!("correcttest focus-cancel: не удалось активировать тестовое окно/edit");
         return ScenarioResult::Fail;
     }
-    if !window.set_layout(EN) {
+    if !window.set_layout(en) {
         log::error!("correcttest focus-cancel: layout apply failed");
         return ScenarioResult::Fail;
     }
@@ -284,6 +304,7 @@ fn run_focus_cancel(window: &TestWindow, dib: &[u8], timings: CorrectorTimings) 
         layouts: collect_layouts(),
         default_cyrillic: crate::core::script::CyrillicDefault::Ru,
         timings,
+        notify_hwnd: None,
     };
 
     if !window.focus_parent() {
@@ -447,9 +468,6 @@ impl TestWindow {
 
     fn focus_parent(&self) -> bool {
         let foreground = test_focus::activate_window(self.parent, None, Duration::from_secs(3));
-        unsafe {
-            let _ = SetFocus(Some(self.parent));
-        }
         pump_messages();
         thread::sleep(Duration::from_millis(50));
         foreground && test_focus::focused_window(self.parent) != Some(self.edit)
@@ -505,6 +523,9 @@ unsafe extern "system" fn test_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_SYSCOMMAND && (wparam.0 & 0xFFF0) == SC_KEYMENU as usize {
+        return LRESULT(0);
+    }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 

@@ -19,7 +19,8 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{
-    CF_BITMAP, CF_DIB, CF_DIBV5, CF_ENHMETAFILE, CF_HDROP, CF_PALETTE, CF_TEXT, CF_UNICODETEXT,
+    CF_BITMAP, CF_DIB, CF_DIBV5, CF_ENHMETAFILE, CF_HDROP, CF_METAFILEPICT, CF_PALETTE, CF_TEXT,
+    CF_UNICODETEXT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CopyImage, IMAGE_BITMAP, IMAGE_FLAGS};
 use windows::core::PCWSTR;
@@ -32,6 +33,7 @@ const FMT_ENHMETAFILE: u32 = CF_ENHMETAFILE.0 as u32;
 const FMT_HDROP: u32 = CF_HDROP.0 as u32;
 const FMT_DIBV5: u32 = CF_DIBV5.0 as u32;
 const FMT_PALETTE: u32 = CF_PALETTE.0 as u32;
+const FMT_METAFILEPICT: u32 = CF_METAFILEPICT.0 as u32;
 
 pub const FORMAT_DIB: u32 = FMT_DIB;
 pub const FORMAT_UNICODETEXT: u32 = FMT_UNICODETEXT;
@@ -53,6 +55,24 @@ pub enum SnapshotKind {
     Ignored,
 }
 
+const IGNORED_FORMAT_NAMES: &[&str] = &[
+    "EnterpriseDataProtectionId",
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "CanIncludeInClipboardHistory",
+    "CanUploadClipboardContentToCloud",
+    "Clipboard Viewer Ignore",
+    "DataObjectAttributes",
+    "DataObjectAttributesRequiringElevation",
+    "Ole Private Data",
+];
+
+/// Системные маркерные форматы Windows, которые не несут переносимых данных.
+pub fn is_ignored_format_name(name: &str) -> bool {
+    IGNORED_FORMAT_NAMES
+        .iter()
+        .any(|ignored| name.eq_ignore_ascii_case(ignored))
+}
+
 /// Словарь известных форматов; custom считается HGLOBAL и проверяется по GlobalSize.
 pub fn snapshot_kind(format: u32) -> SnapshotKind {
     match format {
@@ -60,7 +80,7 @@ pub fn snapshot_kind(format: u32) -> SnapshotKind {
         FMT_BITMAP => SnapshotKind::Bitmap,
         FMT_ENHMETAFILE => SnapshotKind::Metafile,
         FMT_DIB | FMT_DIBV5 | FMT_HDROP => SnapshotKind::Global,
-        FMT_PALETTE => SnapshotKind::Ignored,
+        FMT_PALETTE | FMT_METAFILEPICT => SnapshotKind::Ignored,
         _ => SnapshotKind::Global,
     }
 }
@@ -188,17 +208,31 @@ pub fn snapshot() -> Option<ClipboardSnapshot> {
         if kind == SnapshotKind::Ignored {
             continue;
         }
+        if format >= 0xC000 && is_ignored_format_name(&format_name(format)) {
+            continue;
+        }
 
         let handle = match unsafe { GetClipboardData(format) } {
             Ok(handle) if !handle.is_invalid() => handle,
             Ok(_) => {
-                log::warn!("clipboard: {} has null data", format_name(format));
-                incomplete = true;
+                if format >= 0xC000 {
+                    log::debug!("clipboard: {} has null data (marker)", format_name(format));
+                } else {
+                    log::warn!("clipboard: {} has null data", format_name(format));
+                    incomplete = true;
+                }
                 continue;
             }
             Err(error) => {
-                log::warn!("clipboard: {} read failed: {error}", format_name(format));
-                incomplete = true;
+                if format >= 0xC000 && error.code().0 == 0 {
+                    log::debug!(
+                        "clipboard: {} has empty marker data: {error}",
+                        format_name(format)
+                    );
+                } else {
+                    log::warn!("clipboard: {} read failed: {error}", format_name(format));
+                    incomplete = true;
+                }
                 continue;
             }
         };
@@ -513,6 +547,7 @@ mod tests {
         assert_eq!(snapshot_kind(FMT_HDROP), SnapshotKind::Global);
         assert_eq!(snapshot_kind(0xC000), SnapshotKind::Global);
         assert_eq!(snapshot_kind(FMT_PALETTE), SnapshotKind::Ignored);
+        assert_eq!(snapshot_kind(FMT_METAFILEPICT), SnapshotKind::Ignored);
     }
 
     #[test]
@@ -520,5 +555,27 @@ mod tests {
         assert_eq!(format_name(FMT_UNICODETEXT), "CF_UNICODETEXT");
         assert_eq!(format_name(FMT_BITMAP), "CF_BITMAP");
         assert_eq!(format_name(FMT_DIB), "CF_DIB");
+    }
+
+    #[test]
+    fn ignored_format_names_are_matched_case_insensitively() {
+        assert!(is_ignored_format_name("EnterpriseDataProtectionId"));
+        assert!(is_ignored_format_name("enterprisedataprotectionid"));
+        assert!(is_ignored_format_name(
+            "EXCLUDECLIPBOARDCONTENTFROMMONITORPROCESSING"
+        ));
+        assert!(is_ignored_format_name("CanIncludeInClipboardHistory"));
+        assert!(is_ignored_format_name("canuploadclipboardcontenttocloud"));
+        assert!(is_ignored_format_name("Clipboard Viewer Ignore"));
+        assert!(is_ignored_format_name("DataObjectAttributes"));
+        assert!(is_ignored_format_name(
+            "dataobjectattributesrequiringelevation"
+        ));
+        assert!(is_ignored_format_name("Ole Private Data"));
+
+        assert!(!is_ignored_format_name("HTML Format"));
+        assert!(!is_ignored_format_name("PNG"));
+        assert!(!is_ignored_format_name("Rich Text Format"));
+        assert!(!is_ignored_format_name(""));
     }
 }

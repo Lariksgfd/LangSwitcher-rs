@@ -80,9 +80,8 @@ impl Log for FileLogger {
         let max_files = MAX_FILES.load(Ordering::Relaxed);
         if should_rotate(state.size, line.len(), max_bytes) {
             state.file = None;
-            if rotate(&self.path, max_files).is_ok() {
-                state.size = 0;
-            }
+            let _ = rotate(&self.path, max_files);
+            state.size = 0;
             if let Ok(file) = open_append(&self.path) {
                 state.file = Some(file);
             }

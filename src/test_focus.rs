@@ -18,7 +18,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    SetActiveWindow, SetFocus, VK_MENU,
+    SetActiveWindow, SetFocus, VIRTUAL_KEY, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DispatchMessageW, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo,
@@ -30,6 +30,7 @@ const FOCUS_STEP: Duration = Duration::from_millis(30);
 const FOCUS_TIMEOUT: Duration = Duration::from_secs(3);
 const ALT_DOWN_SETTLE: Duration = Duration::from_millis(30);
 const ALT_UP_SETTLE: Duration = Duration::from_millis(25);
+const DUMMY_VK: u16 = 0xE8;
 
 /// Уникальные чужие thread id, к которым нужно присоединиться.
 pub fn attachment_targets(own: u32, threads: &[u32]) -> Vec<u32> {
@@ -75,38 +76,48 @@ fn attach_threads(threads: Vec<u32>) -> DetachGuard<impl FnMut(u32)> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnlockAction {
+    AltDown,
+    DummyTap,
+    AltUp,
+}
+
 /// Alt down/up вокруг `SetForegroundWindow`: RAII гарантирует keyup.
-struct AltUnlock<F: FnMut(bool) -> bool> {
+struct AltUnlock<F: FnMut(UnlockAction) -> bool> {
     send: F,
     down_sent: bool,
 }
 
-impl<F: FnMut(bool) -> bool> AltUnlock<F> {
+impl<F: FnMut(UnlockAction) -> bool> AltUnlock<F> {
     fn inject(mut send: F) -> Self {
-        let down_sent = send(true);
+        let down_sent = send(UnlockAction::AltDown);
         Self { send, down_sent }
     }
 
     fn release(&mut self) {
         if self.down_sent {
-            let _ = (self.send)(false);
+            // Dummy key 0xE8 не даёт Windows считать это нажатием голого Alt
+            // и открывать системное меню (`SC_KEYMENU`) при отпускании.
+            let _ = (self.send)(UnlockAction::DummyTap);
+            let _ = (self.send)(UnlockAction::AltUp);
             self.down_sent = false;
         }
     }
 }
 
-impl<F: FnMut(bool) -> bool> Drop for AltUnlock<F> {
+impl<F: FnMut(UnlockAction) -> bool> Drop for AltUnlock<F> {
     fn drop(&mut self) {
         self.release();
     }
 }
 
-fn send_alt(down: bool) -> bool {
-    let input = INPUT {
+fn key_input(vk: VIRTUAL_KEY, down: bool) -> INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: VK_MENU,
+                wVk: vk,
                 wScan: 0,
                 dwFlags: if down {
                     KEYBD_EVENT_FLAGS(0)
@@ -117,8 +128,25 @@ fn send_alt(down: bool) -> bool {
                 dwExtraInfo: 0,
             },
         },
-    };
-    unsafe { SendInput(&[input], size_of::<INPUT>() as i32) == 1 }
+    }
+}
+
+fn send_unlock_action(action: UnlockAction) -> bool {
+    match action {
+        UnlockAction::AltDown => {
+            let inputs = [key_input(VK_MENU, true)];
+            unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) == 1 }
+        }
+        UnlockAction::DummyTap => {
+            let dummy = VIRTUAL_KEY(DUMMY_VK);
+            let inputs = [key_input(dummy, true), key_input(dummy, false)];
+            unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) == 2 }
+        }
+        UnlockAction::AltUp => {
+            let inputs = [key_input(VK_MENU, false)];
+            unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) == 1 }
+        }
+    }
 }
 
 /// Ожидание с инъектируемыми часами/сном: тестируется без Win32 и реального
@@ -207,8 +235,8 @@ fn attempt_report(target: HWND, active: bool) -> AttemptReport {
 
 /// Alt-разблокировка нужна только если окно ещё не foreground. Если target
 /// уже foreground, но фокус не тот, достаточно SetActiveWindow/SetFocus.
-fn needs_foreground_unlock(already_active: bool, foreground_is_target: bool) -> bool {
-    !already_active && !foreground_is_target
+fn needs_foreground_unlock(foreground_is_target: bool) -> bool {
+    !foreground_is_target
 }
 
 /// Порядок после Alt down: foreground → Alt up → active → focus. Выделен
@@ -249,12 +277,11 @@ fn pump_messages() {
     }
 }
 
-fn activate_once(target: HWND, focus: Option<HWND>) -> AttemptReport {
+fn activate_once(target: HWND, focus: Option<HWND>, allow_alt_unlock: bool) -> AttemptReport {
     if target.is_invalid() {
         return attempt_report(target, false);
     }
-    let active = is_active(target, focus);
-    if active {
+    if is_active(target, focus) {
         return attempt_report(target, true);
     }
 
@@ -279,10 +306,10 @@ fn activate_once(target: HWND, focus: Option<HWND>) -> AttemptReport {
     }
 
     let mut report = attempt_report(target, false);
-    if needs_foreground_unlock(active, foreground_is_target) {
+    if allow_alt_unlock && needs_foreground_unlock(foreground_is_target) {
         // Alt down снимает foreground-lock; keyup обязан уйти раньше
         // SetActiveWindow/SetFocus и при ошибке.
-        let mut unlock = AltUnlock::inject(send_alt);
+        let mut unlock = AltUnlock::inject(send_unlock_action);
         thread::sleep(ALT_DOWN_SETTLE);
         let (set_foreground, set_active, set_focus) = focus_after_unlock(
             || {
@@ -298,6 +325,9 @@ fn activate_once(target: HWND, focus: Option<HWND>) -> AttemptReport {
         report.set_active = set_active;
         report.set_focus = set_focus;
     } else {
+        if !foreground_is_target {
+            report.set_foreground = Some(unsafe { SetForegroundWindow(target) }.0 != 0);
+        }
         report.set_active = unsafe { SetActiveWindow(target) }.is_ok();
         report.set_focus = unsafe { SetFocus(Some(focus.unwrap_or(target))) }.is_ok();
     }
@@ -327,7 +357,7 @@ pub fn activate_window(target: HWND, focus: Option<HWND>, timeout: Duration) -> 
         FOCUS_STEP,
         || {
             attempts += 1;
-            last = activate_once(target, focus);
+            last = activate_once(target, focus, attempts >= 2);
             last.active
         },
         |step| {
@@ -404,10 +434,9 @@ mod tests {
     }
 
     #[test]
-    fn unlock_is_not_needed_when_already_active_or_target_is_foreground() {
-        assert!(!needs_foreground_unlock(true, false));
-        assert!(!needs_foreground_unlock(false, true));
-        assert!(needs_foreground_unlock(false, false));
+    fn unlock_is_not_needed_when_target_is_foreground() {
+        assert!(!needs_foreground_unlock(true));
+        assert!(needs_foreground_unlock(false));
     }
 
     #[test]
@@ -442,37 +471,51 @@ mod tests {
     fn alt_unlock_releases_on_drop_after_failed_attempt() {
         let calls = RefCell::new(Vec::new());
         {
-            let _unlock = AltUnlock::inject(|down| {
-                calls.borrow_mut().push(down);
+            let _unlock = AltUnlock::inject(|action| {
+                calls.borrow_mut().push(action);
                 true
             });
         }
-        assert_eq!(*calls.borrow(), vec![true, false]);
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                UnlockAction::AltDown,
+                UnlockAction::DummyTap,
+                UnlockAction::AltUp
+            ]
+        );
     }
 
     #[test]
     fn alt_unlock_release_is_idempotent() {
         let calls = RefCell::new(Vec::new());
-        let mut unlock = AltUnlock::inject(|down| {
-            calls.borrow_mut().push(down);
+        let mut unlock = AltUnlock::inject(|action| {
+            calls.borrow_mut().push(action);
             true
         });
         unlock.release();
         unlock.release();
         drop(unlock);
-        assert_eq!(*calls.borrow(), vec![true, false]);
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                UnlockAction::AltDown,
+                UnlockAction::DummyTap,
+                UnlockAction::AltUp
+            ]
+        );
     }
 
     #[test]
     fn alt_unlock_does_not_release_when_down_failed() {
         let calls = RefCell::new(Vec::new());
         {
-            let _unlock = AltUnlock::inject(|down| {
-                calls.borrow_mut().push(down);
+            let _unlock = AltUnlock::inject(|action| {
+                calls.borrow_mut().push(action);
                 false
             });
         }
-        assert_eq!(*calls.borrow(), vec![true]);
+        assert_eq!(*calls.borrow(), vec![UnlockAction::AltDown]);
     }
 
     #[test]

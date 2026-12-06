@@ -4,6 +4,8 @@
 //! Меню: автозапуск вкл/выкл, перечитать конфиг, выход. Все команды уходят
 //! через `PostMessageW` в тот же UI-поток, что и `--quit`/`--reload`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use thiserror::Error;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
@@ -24,6 +26,16 @@ const MENU_AUTOSTART: usize = 1;
 const MENU_RELOAD: usize = 2;
 const MENU_QUIT: usize = 3;
 const TIP: &str = "LangSwitcher";
+
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+struct MenuOpenGuard;
+
+impl Drop for MenuOpenGuard {
+    fn drop(&mut self) {
+        MENU_OPEN.store(false, Ordering::Release);
+    }
+}
 
 /// Ошибка создания иконки.
 #[derive(Debug, Error)]
@@ -90,6 +102,11 @@ pub fn menu_message(command: usize) -> Option<u32> {
 }
 
 fn show_menu(owner: HWND) {
+    if MENU_OPEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _guard = MenuOpenGuard;
+
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         log::warn!("трей: не удалось создать меню");
         return;

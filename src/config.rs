@@ -371,6 +371,7 @@ pub enum LanguageCode {
 pub enum CyrillicLayout {
     #[default]
     Ru,
+    #[serde(alias = "ua")]
     Uk,
 }
 
@@ -484,6 +485,12 @@ mod tests {
     fn iso_alias_selects_ukrainian_iso_code() {
         let config: Config = toml::from_str("[indicator]\nlanguage_code = \"iso\"").unwrap();
         assert_eq!(config.indicator.language_code, LanguageCode::Uk);
+    }
+
+    #[test]
+    fn default_cyrillic_ua_alias_parses_as_uk() {
+        let config: Config = toml::from_str("[corrector]\ndefault_cyrillic = \"ua\"").unwrap();
+        assert_eq!(config.corrector.default_cyrillic, CyrillicLayout::Uk);
     }
 
     #[test]

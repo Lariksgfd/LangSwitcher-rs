@@ -5,7 +5,7 @@ use std::mem::size_of;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT,
-    VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_LWIN, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 
 /// Отпускает Win/Alt/Ctrl/Shift, чтобы хоткей не оставил залипшие модификаторы.
@@ -16,6 +16,11 @@ pub fn release_modifiers() -> bool {
 /// Выделяет `words` слов влево через Ctrl+Shift+Left.
 pub fn select_left(words: usize) -> bool {
     send(&build_select_left(words))
+}
+
+/// Снимает выделение вправо нажатием Right (ставит каретку в конец).
+pub fn deselect_right() -> bool {
+    send(&build_deselect_right())
 }
 
 /// Ctrl+Insert.
@@ -96,7 +101,7 @@ fn build_release_modifiers() -> [INPUT; 8] {
 }
 
 fn build_select_left(words: usize) -> Vec<INPUT> {
-    let words = words.clamp(1, 50);
+    let words = words.clamp(1, 200);
     let mut inputs = Vec::with_capacity(4 + words * 2);
     inputs.push(key(VK_LCONTROL, false, false));
     inputs.push(key(VK_LSHIFT, false, false));
@@ -107,6 +112,10 @@ fn build_select_left(words: usize) -> Vec<INPUT> {
     inputs.push(key(VK_LSHIFT, true, false));
     inputs.push(key(VK_LCONTROL, true, false));
     inputs
+}
+
+fn build_deselect_right() -> [INPUT; 2] {
+    [key(VK_RIGHT, false, true), key(VK_RIGHT, true, true)]
 }
 
 fn build_ctrl_insert() -> Vec<INPUT> {
@@ -229,5 +238,21 @@ mod tests {
         assert_eq!(paste.len(), 4);
         assert_eq!(fields(&paste[1]), (VK_INSERT, false, true));
         assert_eq!(fields(&paste[2]), (VK_INSERT, true, true));
+    }
+
+    #[test]
+    fn select_left_allows_up_to_200_words() {
+        let hundred = build_select_left(100);
+        assert_eq!(hundred.len(), 4 + 100 * 2);
+        let capped = build_select_left(250);
+        assert_eq!(capped.len(), 4 + 200 * 2);
+    }
+
+    #[test]
+    fn deselect_right_sends_extended_right_key() {
+        let inputs = build_deselect_right();
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(fields(&inputs[0]), (VK_RIGHT, false, true));
+        assert_eq!(fields(&inputs[1]), (VK_RIGHT, true, true));
     }
 }

@@ -3,6 +3,7 @@
 pub mod render;
 pub mod theme;
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr;
 use std::time::Instant;
@@ -22,11 +23,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
     GetWindowLongPtrW, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, KillTimer,
-    LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNA,
-    SWP_NOACTIVATE, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WM_DESTROY, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND,
-    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST,
+    WM_PAINT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -91,6 +92,26 @@ impl Metrics {
     }
 }
 
+struct Placement {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+struct ShowPlan {
+    placement: Placement,
+    opacity: u8,
+    fallback_ms: u32,
+    hide_ms: Option<u32>,
+}
+
+enum HideAction {
+    None,
+    Delay(u32),
+    HideNow,
+}
+
 struct IndicatorState {
     config: IndicatorConfig,
     layouts: Vec<Hkl>,
@@ -121,96 +142,53 @@ impl IndicatorState {
         }
     }
 
-    fn show(&mut self, hwnd: HWND, highlight: Hkl) {
+    fn prepare_show(&mut self, highlight: Hkl) -> Option<ShowPlan> {
         self.layouts = collect_all_layouts();
         if self.layouts.is_empty() {
             log::warn!("индикатор: не найдено ни одной раскладки");
-            return;
+            return None;
         }
 
         self.highlight = highlight;
         self.refresh_resources();
-        self.place_and_size(hwnd);
-
-        if let Err(error) = unsafe {
-            SetLayeredWindowAttributes(hwnd, COLORREF(0), self.config.opacity_u8(), LWA_ALPHA)
-        } {
-            log::warn!("индикатор: прозрачность не применилась: {error}");
-        }
-
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNA);
-            let _ = InvalidateRect(Some(hwnd), None, false);
-            let _ = UpdateWindow(hwnd);
-        }
-
         self.visible = true;
         self.shown_at = Instant::now();
-        unsafe {
-            let _ = KillTimer(Some(hwnd), TIMER_HIDE);
-            let _ = KillTimer(Some(hwnd), TIMER_FALLBACK_HIDE);
-            // Страховка срабатывает даже если Win-up потерян или хук отключён.
-            let _ = SetTimer(
-                Some(hwnd),
-                TIMER_FALLBACK_HIDE,
-                fallback_hide_delay(&self.config),
-                None,
-            );
-            if !hook::win_down() {
-                let _ = SetTimer(
-                    Some(hwnd),
-                    TIMER_HIDE,
-                    normal_hide_delay(&self.config),
-                    None,
-                );
-            }
-        }
+
+        Some(ShowPlan {
+            placement: self.placement(),
+            opacity: self.config.opacity_u8(),
+            fallback_ms: fallback_hide_delay(&self.config),
+            hide_ms: (!hook::win_down()).then(|| normal_hide_delay(&self.config)),
+        })
     }
 
-    fn hide(&mut self, hwnd: HWND) {
+    fn prepare_hide(&mut self) -> HideAction {
         if !self.visible {
-            return;
+            return HideAction::None;
         }
-        let _ = unsafe { KillTimer(Some(hwnd), TIMER_HIDE) };
 
         let elapsed = self.shown_at.elapsed().as_millis() as u32;
         let min_visible_ms = self.config.min_visible_ms_u32();
         if elapsed < min_visible_ms {
-            let remaining = (min_visible_ms - elapsed).max(1);
-            unsafe {
-                let _ = SetTimer(Some(hwnd), TIMER_HIDE, remaining, None);
-            }
+            HideAction::Delay((min_visible_ms - elapsed).max(1))
         } else {
-            self.hide_now(hwnd);
+            self.visible = false;
+            self.highlight = Hkl::NONE;
+            HideAction::HideNow
         }
     }
 
-    fn hide_now(&mut self, hwnd: HWND) {
-        unsafe {
-            let _ = KillTimer(Some(hwnd), TIMER_HIDE);
-            let _ = KillTimer(Some(hwnd), TIMER_FALLBACK_HIDE);
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
+    fn prepare_hide_now(&mut self) {
         self.visible = false;
         self.highlight = Hkl::NONE;
     }
 
-    fn refresh(&mut self, hwnd: HWND) {
+    fn prepare_refresh(&mut self) -> Option<Placement> {
         if self.layouts.is_empty() {
-            return;
+            return None;
         }
         self.refresh_resources();
-        if self.visible {
-            self.place_and_size(hwnd);
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-                let _ = UpdateWindow(hwnd);
-            }
-        }
-    }
-
-    fn refresh_theme(&mut self, hwnd: HWND) {
-        self.refresh(hwnd);
+        self.visible.then(|| self.placement())
     }
 
     fn paint(&self, hwnd: HWND, hdc: windows::Win32::Graphics::Gdi::HDC) {
@@ -264,19 +242,14 @@ impl IndicatorState {
         }
     }
 
-    fn place_and_size(&self, hwnd: HWND) {
+    fn placement(&self) -> Placement {
         let area = monitors::area(self.config.monitor);
         let (x, y) = monitors::center(&area, self.metrics.width, self.metrics.height);
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                self.metrics.width,
-                self.metrics.height,
-                SWP_NOACTIVATE,
-            );
+        Placement {
+            x,
+            y,
+            width: self.metrics.width,
+            height: self.metrics.height,
         }
     }
 
@@ -308,10 +281,51 @@ impl Drop for IndicatorState {
     }
 }
 
+fn apply_placement(hwnd: HWND, placement: Placement) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            placement.x,
+            placement.y,
+            placement.width,
+            placement.height,
+            SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn apply_refresh(hwnd: HWND, placement: Placement) {
+    apply_placement(hwnd, placement);
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        let _ = UpdateWindow(hwnd);
+    }
+}
+
+fn execute_hide_action(hwnd: HWND, action: HideAction) {
+    match action {
+        HideAction::None => {}
+        HideAction::Delay(remaining) => unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_HIDE);
+            let _ = SetTimer(Some(hwnd), TIMER_HIDE, remaining, None);
+        },
+        HideAction::HideNow => execute_hide_now(hwnd),
+    }
+}
+
+fn execute_hide_now(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_HIDE);
+        let _ = KillTimer(Some(hwnd), TIMER_FALLBACK_HIDE);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
 /// Окно индикатора; живёт в UI-потоке.
 pub struct Indicator {
     hwnd: HWND,
-    state: Box<IndicatorState>,
+    state: Box<RefCell<IndicatorState>>,
 }
 
 impl Indicator {
@@ -374,12 +388,12 @@ impl Indicator {
             log::debug!("индикатор: DWM rounded corners недоступны: {error}");
         }
 
-        let mut state = Box::new(IndicatorState::new(config));
+        let state = Box::new(RefCell::new(IndicatorState::new(config)));
         unsafe {
             SetWindowLongPtrW(
                 hwnd,
                 GWLP_USERDATA,
-                (&mut *state as *mut IndicatorState).cast::<c_void>() as isize,
+                (&*state as *const RefCell<IndicatorState>).cast::<c_void>() as isize,
             );
         }
 
@@ -388,35 +402,68 @@ impl Indicator {
 
     /// Обновляет конфиг без пересоздания окна.
     pub fn set_config(&mut self, config: &Config) {
-        self.state.config = config.indicator.clone();
-        if self.state.visible {
-            let _ = unsafe {
-                SetLayeredWindowAttributes(
-                    self.hwnd,
-                    COLORREF(0),
-                    self.state.config.opacity_u8(),
-                    LWA_ALPHA,
-                )
-            };
-            self.state.refresh(self.hwnd);
-        } else {
-            self.state.refresh_theme(self.hwnd);
+        let (opacity, placement) = {
+            let mut state = self.state.borrow_mut();
+            state.config = config.indicator.clone();
+            let opacity = state.visible.then(|| state.config.opacity_u8());
+            let placement = state.prepare_refresh();
+            (opacity, placement)
+        };
+        if let Some(opacity) = opacity {
+            let _ =
+                unsafe { SetLayeredWindowAttributes(self.hwnd, COLORREF(0), opacity, LWA_ALPHA) };
+        }
+        if let Some(placement) = placement {
+            apply_refresh(self.hwnd, placement);
         }
     }
 
     /// Показывает индикатор с подсветкой `highlight`.
     pub fn show(&mut self, highlight: Hkl) {
-        self.state.show(self.hwnd, highlight);
+        let plan = {
+            let mut state = self.state.borrow_mut();
+            state.prepare_show(highlight)
+        };
+        let Some(plan) = plan else {
+            return;
+        };
+
+        apply_placement(self.hwnd, plan.placement);
+        if let Err(error) =
+            unsafe { SetLayeredWindowAttributes(self.hwnd, COLORREF(0), plan.opacity, LWA_ALPHA) }
+        {
+            log::warn!("индикатор: прозрачность не применилась: {error}");
+        }
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            let _ = UpdateWindow(self.hwnd);
+            let _ = KillTimer(Some(self.hwnd), TIMER_HIDE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_FALLBACK_HIDE);
+            // Страховка срабатывает даже если Win-up потерян или хук отключён.
+            let _ = SetTimer(Some(self.hwnd), TIMER_FALLBACK_HIDE, plan.fallback_ms, None);
+            if let Some(hide_ms) = plan.hide_ms {
+                let _ = SetTimer(Some(self.hwnd), TIMER_HIDE, hide_ms, None);
+            }
+        }
     }
 
     /// Скрывает индикатор с учётом min-visible.
     pub fn hide(&mut self) {
-        self.state.hide(self.hwnd);
+        let action = {
+            let mut state = self.state.borrow_mut();
+            state.prepare_hide()
+        };
+        execute_hide_action(self.hwnd, action);
     }
 
     /// Скрывает немедленно (shutdown/selftest).
     pub fn hide_now(&mut self) {
-        self.state.hide_now(self.hwnd);
+        {
+            let mut state = self.state.borrow_mut();
+            state.prepare_hide_now();
+        }
+        execute_hide_now(self.hwnd);
     }
 
     /// Реальная видимость окна через Win32.
@@ -476,17 +523,19 @@ unsafe extern "system" fn indicator_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut IndicatorState;
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<IndicatorState>;
     if raw.is_null() {
         return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
-    let state = unsafe { &mut *raw };
+    let cell = unsafe { &*raw };
 
     match message {
         WM_PAINT => {
             let mut paint = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
-            state.paint(hwnd, hdc);
+            if let Ok(state) = cell.try_borrow() {
+                state.paint(hwnd, hdc);
+            }
             unsafe {
                 let _ = EndPaint(hwnd, &paint);
             }
@@ -494,8 +543,31 @@ unsafe extern "system" fn indicator_proc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
-            if wparam.0 == TIMER_HIDE || wparam.0 == TIMER_FALLBACK_HIDE {
-                state.hide(hwnd);
+            if wparam.0 == TIMER_FALLBACK_HIDE {
+                if hook::win_down() && hook::physical_win_down() {
+                    let delay = match cell.try_borrow() {
+                        Ok(state) => fallback_hide_delay(&state.config),
+                        Err(_) => return LRESULT(0),
+                    };
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), TIMER_FALLBACK_HIDE, delay, None);
+                    }
+                } else {
+                    match cell.try_borrow_mut() {
+                        Ok(mut state) => state.prepare_hide_now(),
+                        Err(_) => return LRESULT(0),
+                    }
+                    execute_hide_now(hwnd);
+                }
+            } else if wparam.0 == TIMER_HIDE {
+                if hook::win_down() && hook::physical_win_down() {
+                    return LRESULT(0);
+                }
+                let action = match cell.try_borrow_mut() {
+                    Ok(mut state) => state.prepare_hide(),
+                    Err(_) => return LRESULT(0),
+                };
+                execute_hide_action(hwnd, action);
             }
             LRESULT(0)
         }
@@ -504,21 +576,35 @@ unsafe extern "system" fn indicator_proc(
         WM_DPICHANGED => {
             // Метрики/шрифт пересчитываются из DPI монитора, окно заново
             // центрируется; скрытый индикатор ресурсы не трогает зря.
-            state.refresh(hwnd);
+            let placement = match cell.try_borrow_mut() {
+                Ok(mut state) => state.prepare_refresh(),
+                Err(_) => return LRESULT(0),
+            };
+            if let Some(placement) = placement {
+                apply_refresh(hwnd, placement);
+            }
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
             if is_theme_setting(setting_change_name(lparam).as_deref()) {
-                state.refresh_theme(hwnd);
+                let placement = match cell.try_borrow_mut() {
+                    Ok(mut state) => state.prepare_refresh(),
+                    Err(_) => return LRESULT(0),
+                };
+                if let Some(placement) = placement {
+                    apply_refresh(hwnd, placement);
+                }
             }
             LRESULT(0)
         }
         WM_DWMCOLORIZATIONCOLORCHANGED => {
-            state.refresh_theme(hwnd);
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            let placement = match cell.try_borrow_mut() {
+                Ok(mut state) => state.prepare_refresh(),
+                Err(_) => return LRESULT(0),
+            };
+            if let Some(placement) = placement {
+                apply_refresh(hwnd, placement);
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },

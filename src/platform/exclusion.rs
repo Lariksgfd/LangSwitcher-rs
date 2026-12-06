@@ -43,7 +43,7 @@ impl ExclusionCache {
         if hwnd == 0 || pid == 0 {
             return CacheLookup::Hit(false);
         }
-        if self.hwnd.load(Ordering::Acquire) == hwnd {
+        if self.hwnd.load(Ordering::Acquire) == hwnd && self.pid.load(Ordering::Acquire) == pid {
             return CacheLookup::Hit(self.excluded.load(Ordering::Acquire));
         }
         if self.pid.load(Ordering::Acquire) == pid {
@@ -333,5 +333,21 @@ mod tests {
 
         reset_global_cache();
         set_patterns(&[]);
+    }
+
+    #[test]
+    fn reused_hwnd_with_different_pid_misses_cache() {
+        let cache = ExclusionCache::new();
+        assert_eq!(cache.lookup(0x10, 100), CacheLookup::Request);
+        cache.complete(0x10, 100, true);
+        assert_eq!(cache.lookup(0x10, 100), CacheLookup::Hit(true));
+
+        assert_eq!(
+            cache.lookup(0x10, 200),
+            CacheLookup::Request,
+            "новый pid при том же HWND не должен получать старый результат"
+        );
+        cache.complete(0x10, 200, false);
+        assert_eq!(cache.lookup(0x10, 200), CacheLookup::Hit(false));
     }
 }

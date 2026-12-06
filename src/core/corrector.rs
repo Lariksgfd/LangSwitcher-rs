@@ -6,16 +6,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+    GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW,
 };
 
 use crate::config::CorrectorConfig;
-use crate::core::convert::{build_layout_map_isolated, convert_text};
+use crate::core::convert::{build_layout_map_cached, convert_text};
 use crate::core::lang::{Hkl, lang_of};
 use crate::core::layouts::LayoutSet;
 use crate::core::script::{CyrillicDefault, TargetScript, choose_cyrillic_layout, target_script};
+use crate::platform::controller::WM_APP_SHOW;
 use crate::platform::{clipboard, input, layout_apply};
 
 /// Тайминги и лимиты автозамены из конфига.
@@ -204,6 +205,7 @@ pub struct CorrectionRequest {
     pub layouts: LayoutSet,
     pub default_cyrillic: CyrillicDefault,
     pub timings: CorrectorTimings,
+    pub notify_hwnd: Option<isize>,
 }
 
 #[derive(Debug, Error)]
@@ -242,12 +244,14 @@ trait CorrectorIo {
     fn clear(&self) -> bool;
     fn sequence(&self) -> u32;
     fn select_left(&self, words: usize) -> bool;
+    fn deselect_right(&self) -> bool;
     fn copy(&self) -> bool;
     fn text(&self) -> Option<String>;
     fn set_text(&self, text: &str) -> clipboard::SetTextOutcome;
     fn restore(&self, snapshot: Self::Snapshot) -> bool;
     fn convert(&self, text: &str, source: Hkl, target: Hkl) -> Option<String>;
     fn switch_layout(&self, target: Hkl, foreground: isize) -> bool;
+    fn notify_layout_switched(&self, target: Hkl, notify_hwnd: Option<isize>);
     fn paste(&self) -> bool;
     fn sleep(&self, ms: u64);
 }
@@ -289,6 +293,10 @@ impl CorrectorIo for Win32CorrectorIo {
         input::select_left(words)
     }
 
+    fn deselect_right(&self) -> bool {
+        input::deselect_right()
+    }
+
     fn copy(&self) -> bool {
         input::copy()
     }
@@ -306,8 +314,8 @@ impl CorrectorIo for Win32CorrectorIo {
     }
 
     fn convert(&self, text: &str, source: Hkl, target: Hkl) -> Option<String> {
-        let source_map = build_layout_map_isolated(source);
-        let target_map = build_layout_map_isolated(target);
+        let source_map = build_layout_map_cached(source);
+        let target_map = build_layout_map_cached(target);
         Some(convert_text(text, &source_map, &target_map))
     }
 
@@ -316,6 +324,21 @@ impl CorrectorIo for Win32CorrectorIo {
             target,
             Some(HWND(foreground as *mut core::ffi::c_void)),
         )
+    }
+
+    fn notify_layout_switched(&self, target: Hkl, notify_hwnd: Option<isize>) {
+        if let Some(hwnd) = notify_hwnd
+            && hwnd != 0
+        {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as *mut core::ffi::c_void)),
+                    WM_APP_SHOW,
+                    WPARAM(target.raw() as usize),
+                    LPARAM(0),
+                );
+            }
+        }
     }
 
     fn paste(&self) -> bool {
@@ -375,10 +398,13 @@ fn run_with_io<I: CorrectorIo>(
         return Err(CorrectError::Cancelled);
     }
 
-    let mut copy_sequence = 0u32;
+    let mut copy_sequence = io.sequence();
     let text = match copy_selection(io, &request, cancel, &mut copy_sequence) {
         Ok(text) => text,
         Err(error) => {
+            if matches!(error, CorrectError::NoSelection) {
+                maybe_deselect_right(io, &request, cancel);
+            }
             restore_if_unchanged(io, snapshot.take(), RestoreGuard::new(copy_sequence));
             return Err(error);
         }
@@ -427,6 +453,7 @@ fn run_with_io<I: CorrectorIo>(
         text.chars().count()
     );
     if converted.is_empty() || converted == text {
+        maybe_deselect_right(io, &request, cancel);
         restore_if_unchanged(io, snapshot.take(), RestoreGuard::new(copy_sequence));
         return Err(CorrectError::NoChange);
     }
@@ -474,9 +501,10 @@ fn run_with_io<I: CorrectorIo>(
             CorrectError::FocusChanged
         });
     }
-    if !io.switch_layout(plan.target, request.focus.foreground()) {
-        restore_if_unchanged(io, snapshot.take(), guard);
-        return Err(CorrectError::LayoutApply);
+    if io.switch_layout(plan.target, request.focus.foreground()) {
+        io.notify_layout_switched(plan.target, request.notify_hwnd);
+    } else {
+        log::warn!("corrector: раскладка не подтвердилась, продолжаю вставку");
     }
     if is_cancelled(cancel) || !io.focus_is_same(request.focus, request.thread_id) {
         restore_if_unchanged(io, snapshot.take(), guard);
@@ -527,7 +555,9 @@ fn copy_selection<I: CorrectorIo>(
             }
             io.sleep(request.timings.selection_delay_ms);
         }
-        if let Some(text) = copy_now(io, request, cancel, sequence)? {
+        if let Some(text) = copy_now(io, request, cancel, sequence)?
+            && !text.trim().is_empty()
+        {
             return Ok(text);
         }
     }
@@ -593,6 +623,13 @@ fn check_focus<I: CorrectorIo>(io: &I, request: &CorrectionRequest) -> Result<()
 
 fn is_cancelled(cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+fn maybe_deselect_right<I: CorrectorIo>(io: &I, request: &CorrectionRequest, cancel: &AtomicBool) {
+    if !is_cancelled(cancel) && io.focus_is_same(request.focus, request.thread_id) {
+        let _ = io.deselect_right();
+    }
 }
 
 #[cfg(windows)]
@@ -776,6 +813,7 @@ mod tests {
                 key_delay_ms: 1,
                 paste_delay_ms: 1,
             },
+            notify_hwnd: None,
         }
     }
 
@@ -783,13 +821,16 @@ mod tests {
         focus_script: Mutex<VecDeque<bool>>,
         releases: AtomicUsize,
         snapshots: AtomicUsize,
+        clear_ok: AtomicBool,
         clears: AtomicUsize,
         sequence: AtomicU32,
         select_ok: AtomicBool,
         selects: AtomicUsize,
+        deselects: AtomicUsize,
         copy_ok: AtomicBool,
         copies: AtomicUsize,
         text: Mutex<Option<String>>,
+        text_script: Mutex<VecDeque<Option<String>>>,
         set_ok: AtomicBool,
         set_changes_sequence: AtomicBool,
         set_change_is_own: AtomicBool,
@@ -798,6 +839,7 @@ mod tests {
         converted: Mutex<Option<String>>,
         switches: AtomicUsize,
         switch_ok: AtomicBool,
+        notifications: AtomicUsize,
         pastes: AtomicUsize,
         paste_ok: AtomicBool,
         sleep_ms: AtomicUsize,
@@ -810,13 +852,16 @@ mod tests {
                 focus_script: Mutex::new(VecDeque::new()),
                 releases: AtomicUsize::new(0),
                 snapshots: AtomicUsize::new(0),
+                clear_ok: AtomicBool::new(true),
                 clears: AtomicUsize::new(0),
                 sequence: AtomicU32::new(0),
                 select_ok: AtomicBool::new(true),
                 selects: AtomicUsize::new(0),
+                deselects: AtomicUsize::new(0),
                 copy_ok: AtomicBool::new(true),
                 copies: AtomicUsize::new(0),
                 text: Mutex::new(Some("ghbdtn".to_string())),
+                text_script: Mutex::new(VecDeque::new()),
                 set_ok: AtomicBool::new(true),
                 set_changes_sequence: AtomicBool::new(false),
                 set_change_is_own: AtomicBool::new(false),
@@ -825,6 +870,7 @@ mod tests {
                 converted: Mutex::new(Some("привет".to_string())),
                 switches: AtomicUsize::new(0),
                 switch_ok: AtomicBool::new(true),
+                notifications: AtomicUsize::new(0),
                 pastes: AtomicUsize::new(0),
                 paste_ok: AtomicBool::new(true),
                 sleep_ms: AtomicUsize::new(0),
@@ -864,8 +910,12 @@ mod tests {
 
         fn clear(&self) -> bool {
             self.clears.fetch_add(1, Ordering::AcqRel);
-            self.sequence.fetch_add(1, Ordering::AcqRel);
-            true
+            if self.clear_ok.load(Ordering::Acquire) {
+                self.sequence.fetch_add(1, Ordering::AcqRel);
+                true
+            } else {
+                false
+            }
         }
 
         fn sequence(&self) -> u32 {
@@ -875,6 +925,11 @@ mod tests {
         fn select_left(&self, _words: usize) -> bool {
             self.selects.fetch_add(1, Ordering::AcqRel);
             self.select_ok.load(Ordering::Acquire)
+        }
+
+        fn deselect_right(&self) -> bool {
+            self.deselects.fetch_add(1, Ordering::AcqRel);
+            true
         }
 
         fn copy(&self) -> bool {
@@ -888,6 +943,13 @@ mod tests {
         }
 
         fn text(&self) -> Option<String> {
+            let mut script = self
+                .text_script
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(next) = script.pop_front() {
+                return next;
+            }
             self.text
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -926,6 +988,10 @@ mod tests {
         fn switch_layout(&self, _target: Hkl, _foreground: isize) -> bool {
             self.switches.fetch_add(1, Ordering::AcqRel);
             self.switch_ok.load(Ordering::Acquire)
+        }
+
+        fn notify_layout_switched(&self, _target: Hkl, _notify_hwnd: Option<isize>) {
+            self.notifications.fetch_add(1, Ordering::AcqRel);
         }
 
         fn paste(&self) -> bool {
@@ -1255,5 +1321,81 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(finished.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn trailing_space_retries_selection_and_converts() {
+        let fake = FakeIo::new();
+        *fake
+            .text_script
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            VecDeque::from([Some(" ".to_string()), Some("ghbdtn ".to_string())]);
+        let mut req = request();
+        req.timings.selection_retries = 1;
+        let cancel = AtomicBool::new(false);
+
+        let result = run_with_io(req, &fake, &cancel);
+        assert!(result.is_ok());
+        assert_eq!(fake.selects.load(Ordering::Acquire), 2);
+        assert_eq!(fake.pastes.load(Ordering::Acquire), 1);
+        assert_eq!(fake.notifications.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn no_selection_deselects_and_restores_clipboard() {
+        let fake = FakeIo::new();
+        *fake.text.lock().unwrap_or_else(PoisonError::into_inner) = Some("   ".to_string());
+        let mut req = request();
+        req.timings.selection_retries = 1;
+        let cancel = AtomicBool::new(false);
+
+        let result = run_with_io(req, &fake, &cancel);
+        assert!(matches!(result, Err(CorrectError::NoSelection)));
+        assert_eq!(fake.deselects.load(Ordering::Acquire), 1);
+        assert_eq!(fake.restores.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn no_change_deselects_and_restores_clipboard() {
+        let fake = FakeIo::new();
+        *fake.text.lock().unwrap_or_else(PoisonError::into_inner) = Some("ghbdtn".to_string());
+        *fake
+            .converted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some("ghbdtn".to_string());
+        let cancel = AtomicBool::new(false);
+
+        let result = run_with_io(request(), &fake, &cancel);
+        assert!(matches!(result, Err(CorrectError::NoChange)));
+        assert_eq!(fake.deselects.load(Ordering::Acquire), 1);
+        assert_eq!(fake.restores.load(Ordering::Acquire), 1);
+        assert_eq!(fake.sets.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn clear_failure_with_nonzero_sequence_still_restores() {
+        let fake = FakeIo::new();
+        fake.sequence.store(42, Ordering::Release);
+        fake.clear_ok.store(false, Ordering::Release);
+        let cancel = AtomicBool::new(false);
+
+        let result = run_with_io(request(), &fake, &cancel);
+        assert!(matches!(result, Err(CorrectError::NoSelection)));
+        assert_eq!(fake.deselects.load(Ordering::Acquire), 1);
+        assert_eq!(fake.restores.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn switch_layout_failure_still_pastes_without_notification() {
+        let fake = FakeIo::new();
+        fake.switch_ok.store(false, Ordering::Release);
+        let cancel = AtomicBool::new(false);
+
+        let result = run_with_io(request(), &fake, &cancel);
+        assert!(result.is_ok());
+        assert_eq!(fake.pastes.load(Ordering::Acquire), 1);
+        assert_eq!(fake.notifications.load(Ordering::Acquire), 0);
+        assert_eq!(fake.restores.load(Ordering::Acquire), 1);
     }
 }

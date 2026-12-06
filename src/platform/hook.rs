@@ -14,7 +14,8 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    SendInput, VIRTUAL_KEY, VK_LSHIFT, VK_LWIN, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
+    SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostMessageW,
@@ -128,6 +129,26 @@ pub fn set_layouts(layouts: &LayoutSet) {
 /// Включает или выключает обработку Win+Space без снятия хука.
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Release);
+    if !enabled {
+        reset_state();
+        post(WM_APP_HIDE, 0);
+    }
+}
+
+/// Сбрасывает залипшие флаги корректора, если клавиша уже физически отпущена.
+pub fn clear_stale_corrector_held() {
+    for (vk_atom, held_atom) in [
+        (&HOTKEY_SHORT_VK, &CORRECTOR_SHORT_HELD),
+        (&HOTKEY_LONG_VK, &CORRECTOR_LONG_HELD),
+    ] {
+        let vk = vk_atom.load(Ordering::Acquire);
+        if vk != 0
+            && held_atom.load(Ordering::Acquire)
+            && !physical_key_down(VIRTUAL_KEY(vk as u16))
+        {
+            held_atom.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// Включает/выключает перехват Pause/ScrollLock по конфигу corrector.enabled.
@@ -267,6 +288,7 @@ unsafe extern "system" fn low_level_proc(code: i32, wparam: WPARAM, lparam: LPAR
                 up,
                 CORRECTOR_ENABLED.load(Ordering::Relaxed),
                 foreground_excluded(),
+                has_blocking_modifier(),
                 short,
                 long,
                 &CORRECTOR_SHORT_HELD,
@@ -399,6 +421,7 @@ fn corrector_action(
     up: bool,
     enabled: bool,
     excluded: bool,
+    modifier_down: bool,
     short: HotkeyBinding,
     long: HotkeyBinding,
     short_held: &AtomicBool,
@@ -416,20 +439,38 @@ fn corrector_action(
         return Some(CorrectorAction::Pass);
     }
     if down {
+        if modifier_down && !held.load(Ordering::Acquire) {
+            return Some(CorrectorAction::Pass);
+        }
         if held.swap(true, Ordering::AcqRel) {
             Some(CorrectorAction::Swallow)
         } else {
             Some(CorrectorAction::Post(binding.words))
         }
     } else if up {
-        held.store(false, Ordering::Release);
-        Some(CorrectorAction::Swallow)
+        if held.swap(false, Ordering::AcqRel) {
+            Some(CorrectorAction::Swallow)
+        } else {
+            Some(CorrectorAction::Pass)
+        }
     } else {
         Some(CorrectorAction::Swallow)
     }
 }
 
-fn physical_win_down() -> bool {
+fn has_blocking_modifier() -> bool {
+    physical_key_down(VK_CONTROL)
+        || physical_key_down(VK_LCONTROL)
+        || physical_key_down(VK_RCONTROL)
+        || physical_key_down(VK_MENU)
+        || physical_key_down(VK_LMENU)
+        || physical_key_down(VK_RMENU)
+        || physical_key_down(VK_LWIN)
+        || physical_key_down(VK_RWIN)
+}
+
+/// `true`, если `LWin` или `RWin` физически нажаты по `GetAsyncKeyState`.
+pub fn physical_win_down() -> bool {
     physical_key_down(VK_LWIN) || physical_key_down(VK_RWIN)
 }
 
@@ -527,6 +568,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 short,
                 long,
                 &pause_held,
@@ -543,6 +585,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 false,
                 short,
                 long,
@@ -561,6 +604,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
                 short,
                 long,
                 &pause_held,
@@ -578,6 +622,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
                 short,
                 long,
                 &pause_held,
@@ -591,6 +636,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 false,
                 short,
                 long,
@@ -606,6 +652,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
                 false,
                 short,
                 long,
@@ -626,6 +673,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
                 false,
                 short,
                 long,
@@ -650,6 +698,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
                 short,
                 long,
                 &pause_held,
@@ -666,6 +715,7 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
                 short,
                 long,
                 &pause_held,
@@ -683,6 +733,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
                 short,
                 disabled_long,
                 &pause_held,
@@ -696,6 +747,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 false,
                 short,
                 long,
@@ -725,6 +777,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
                 short,
                 long,
                 &pause_held,
@@ -738,6 +791,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 false,
                 short,
                 long,
@@ -790,5 +844,135 @@ mod tests {
         TEST_MODE.store(false, Ordering::Release);
         set_enabled(true);
         assert!(preserved, "install preparation must not force ENABLED=true");
+    }
+
+    #[test]
+    fn set_enabled_false_resets_hook_and_corrector_state() {
+        WIN_DOWN.store(true, Ordering::Release);
+        SHIFT_DOWN.store(true, Ordering::Release);
+        SPACE_HELD.store(true, Ordering::Release);
+        HIGHLIGHT.store(0x0409_0409, Ordering::Release);
+        CORRECTOR_SHORT_HELD.store(true, Ordering::Release);
+        CORRECTOR_LONG_HELD.store(true, Ordering::Release);
+
+        set_enabled(false);
+
+        assert!(!WIN_DOWN.load(Ordering::Acquire));
+        assert!(!SHIFT_DOWN.load(Ordering::Acquire));
+        assert!(!SPACE_HELD.load(Ordering::Acquire));
+        assert_eq!(HIGHLIGHT.load(Ordering::Acquire), 0);
+        assert!(!CORRECTOR_SHORT_HELD.load(Ordering::Acquire));
+        assert!(!CORRECTOR_LONG_HELD.load(Ordering::Acquire));
+
+        set_enabled(true);
+    }
+
+    #[test]
+    fn corrector_passes_win_pause_and_ctrl_break_without_sticking() {
+        let pause_held = AtomicBool::new(false);
+        let scroll_held = AtomicBool::new(false);
+        let (short, long) = bindings();
+
+        assert_eq!(
+            corrector_action(
+                VK_PAUSE_CODE,
+                true,
+                false,
+                true,
+                false,
+                true,
+                short,
+                long,
+                &pause_held,
+                &scroll_held
+            ),
+            Some(CorrectorAction::Pass)
+        );
+        assert!(!pause_held.load(Ordering::Acquire));
+
+        assert_eq!(
+            corrector_action(
+                VK_PAUSE_CODE,
+                true,
+                false,
+                true,
+                false,
+                true,
+                short,
+                long,
+                &pause_held,
+                &scroll_held
+            ),
+            Some(CorrectorAction::Pass)
+        );
+        assert!(!pause_held.load(Ordering::Acquire));
+
+        assert_eq!(
+            corrector_action(
+                VK_PAUSE_CODE,
+                false,
+                true,
+                true,
+                false,
+                true,
+                short,
+                long,
+                &pause_held,
+                &scroll_held
+            ),
+            Some(CorrectorAction::Pass)
+        );
+        assert!(!pause_held.load(Ordering::Acquire));
+
+        assert_eq!(
+            corrector_action(
+                VK_PAUSE_CODE,
+                false,
+                true,
+                true,
+                false,
+                false,
+                short,
+                long,
+                &pause_held,
+                &scroll_held
+            ),
+            Some(CorrectorAction::Pass)
+        );
+        assert!(!pause_held.load(Ordering::Acquire));
+
+        // Обычный старт корректора не ломается, даже если на up модификатор уже зажали.
+        assert_eq!(
+            corrector_action(
+                VK_PAUSE_CODE,
+                true,
+                false,
+                true,
+                false,
+                false,
+                short,
+                long,
+                &pause_held,
+                &scroll_held
+            ),
+            Some(CorrectorAction::Post(1))
+        );
+        assert!(pause_held.load(Ordering::Acquire));
+        assert_eq!(
+            corrector_action(
+                VK_PAUSE_CODE,
+                false,
+                true,
+                true,
+                false,
+                true,
+                short,
+                long,
+                &pause_held,
+                &scroll_held
+            ),
+            Some(CorrectorAction::Swallow)
+        );
+        assert!(!pause_held.load(Ordering::Acquire));
     }
 }

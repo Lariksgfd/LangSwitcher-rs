@@ -9,13 +9,13 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IDC_ARROW, LoadCursorW, MSG,
-    PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOW, SetForegroundWindow, ShowWindow,
-    TranslateMessage, WM_QUIT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    PM_REMOVE, PeekMessageW, RegisterClassW, SC_KEYMENU, SW_SHOW, SetForegroundWindow, ShowWindow,
+    TranslateMessage, WM_QUIT, WM_SYSCOMMAND, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::config::Config;
-use crate::core::lang::{Hkl, Lang, lang_of};
+use crate::core::lang::{Hkl, lang_of};
 use crate::core::layouts::collect_layouts;
 use crate::platform::indicator::Indicator;
 use crate::platform::indicator::render::GdiPlus;
@@ -64,15 +64,22 @@ pub fn run() -> i32 {
     let mut fails = 0u32;
 
     indicator.show(target);
-    thread::sleep(Duration::from_millis(80));
+    pump_pending();
+    thread::sleep(Duration::from_millis(40));
+    pump_pending();
     let visible = indicator.is_visible();
     log::info!("indicator shows: {}", if visible { "PASS" } else { "FAIL" });
     if !visible {
         fails += 1;
     }
 
-    indicator.hide_now();
-    thread::sleep(Duration::from_millis(350));
+    indicator.hide();
+    let hide_deadline = Instant::now() + Duration::from_millis(400);
+    while indicator.is_visible() && Instant::now() < hide_deadline {
+        pump_pending();
+        thread::sleep(Duration::from_millis(10));
+    }
+    pump_pending();
     let hidden = !indicator.is_visible();
     log::info!("indicator hides: {}", if hidden { "PASS" } else { "FAIL" });
     if !hidden {
@@ -86,12 +93,8 @@ pub fn run() -> i32 {
         hkl_hex(original)
     );
 
-    let probes = [
-        (layouts.ru, Lang::Ru, "RU"),
-        (layouts.en, Lang::En, "EN"),
-        (layouts.uk, Lang::Uk, "UA"),
-    ];
-    for (layout, _wanted, name) in probes {
+    let probes = [(layouts.ru, "RU"), (layouts.en, "EN"), (layouts.uk, "UA")];
+    for (layout, name) in probes {
         let Some(layout) = layout else {
             log::info!("switch {name}: SKIP (not installed)");
             continue;
@@ -241,6 +244,9 @@ unsafe extern "system" fn test_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_SYSCOMMAND && (wparam.0 & 0xFFF0) == SC_KEYMENU as usize {
+        return LRESULT(0);
+    }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 

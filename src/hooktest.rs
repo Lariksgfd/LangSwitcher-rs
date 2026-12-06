@@ -195,7 +195,7 @@ pub fn run() -> i32 {
     );
 
     let worker_context = Arc::clone(&context);
-    let worker = thread::spawn(move || run_worker(worker_context, layouts, original));
+    let worker = thread::spawn(move || run_worker(worker_context, layouts));
 
     let started = Instant::now();
     let mut message = MSG::default();
@@ -250,7 +250,6 @@ pub fn run() -> i32 {
     }
 
     let fails = context.fails.load(Ordering::Acquire);
-    context.stop.store(true, Ordering::Release);
     controller.set_handler(None, ptr::null_mut());
     destroy_test_window(test_window);
 
@@ -576,12 +575,12 @@ fn handle_hex(raw: isize) -> String {
     format!("0x{:X}", raw as usize)
 }
 
-fn run_worker(context: Arc<HookTestContext>, layouts: LayoutSet, original: Hkl) {
+fn run_worker(context: Arc<HookTestContext>, layouts: LayoutSet) {
     // В release профиле panic=abort: catch_unwind не перехватит панику.
     // Worker не содержит паникующих путей; DoneGuard закрывает watchdog при
     // обычном выходе (и при unwind в dev-профиле).
     let _done = DoneGuard(&context.done);
-    run_steps(&context, &layouts, original);
+    run_steps(&context, &layouts);
 }
 
 struct DoneGuard<'a>(&'a AtomicBool);
@@ -592,7 +591,7 @@ impl Drop for DoneGuard<'_> {
     }
 }
 
-fn run_steps(context: &HookTestContext, layouts: &LayoutSet, original: Hkl) {
+fn run_steps(context: &HookTestContext, layouts: &LayoutSet) {
     let window = HWND(context.test_hwnd.load(Ordering::Acquire) as *mut c_void);
 
     step(context, 1);
@@ -674,26 +673,6 @@ fn run_steps(context: &HookTestContext, layouts: &LayoutSet, original: Hkl) {
         log::info!("hooktest UA combos: SKIP (UA not installed)");
     }
 
-    step(context, 8);
-    if original.is_none() {
-        return;
-    }
-    let applied = apply_layout_blocking(original, Some(window));
-    thread::sleep(Duration::from_millis(200));
-    let now = layout_of_window(window);
-    let restored = now == original;
-    log::info!(
-        "hooktest restore: {} (apply={}, got={} @ {}, want={} @ {})",
-        if restored { "PASS" } else { "FAIL" },
-        applied,
-        lang_of(now).label(),
-        hkl_hex(now),
-        lang_of(original).label(),
-        hkl_hex(original)
-    );
-    if !restored {
-        context.fails.fetch_add(1, Ordering::AcqRel);
-    }
     step(context, 99);
 }
 
@@ -724,7 +703,7 @@ fn run_combo(
         }
 
         send_combo(with_shift);
-        thread::sleep(Duration::from_millis(450));
+        thread::sleep(Duration::from_millis(150));
         let got = lang_of(layout_of_window(window));
         if got == expected {
             log::info!("{label}: PASS");
