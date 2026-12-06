@@ -243,6 +243,15 @@ fn run_scenario(
 
     let actual = window.text();
     let text_ok = actual == scenario.expected;
+    if !text_ok {
+        log::warn!(
+            "correcttest {}: mismatch unchanged={} actual={:?} expected={:?}",
+            scenario.name,
+            actual == scenario.text,
+            actual,
+            scenario.expected
+        );
+    }
     let clipboard_text_ok = clipboard::text().as_deref() == Some(CLIP_MARKER);
     let clipboard_formats_ok = clipboard::has_format(clipboard::FORMAT_UNICODETEXT)
         && clipboard::has_format(clipboard::FORMAT_DIB);
@@ -467,7 +476,8 @@ impl TestWindow {
     }
 
     fn focus_parent(&self) -> bool {
-        let foreground = test_focus::activate_window(self.parent, None, Duration::from_secs(3));
+        let foreground =
+            test_focus::activate_window(self.parent, Some(self.parent), Duration::from_secs(3));
         pump_messages();
         thread::sleep(Duration::from_millis(50));
         foreground && test_focus::focused_window(self.parent) != Some(self.edit)

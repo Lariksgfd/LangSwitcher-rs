@@ -506,6 +506,7 @@ fn run_with_io<I: CorrectorIo>(
     } else {
         log::warn!("corrector: раскладка не подтвердилась, продолжаю вставку");
     }
+    io.sleep(request.timings.selection_delay_ms);
     if is_cancelled(cancel) || !io.focus_is_same(request.focus, request.thread_id) {
         restore_if_unchanged(io, snapshot.take(), guard);
         return Err(if is_cancelled(cancel) {

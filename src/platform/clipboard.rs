@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::slice;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardFormatNameW, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -23,7 +24,7 @@ use windows::Win32::System::Ole::{
     CF_UNICODETEXT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CopyImage, IMAGE_BITMAP, IMAGE_FLAGS};
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 const FMT_TEXT: u32 = CF_TEXT.0 as u32;
 const FMT_BITMAP: u32 = CF_BITMAP.0 as u32;
@@ -368,6 +369,9 @@ pub fn set_text(text: &str) -> SetTextOutcome {
         )
     };
     let ok = set_global_data(FMT_UNICODETEXT, bytes);
+    if ok {
+        mark_transient_clipboard();
+    }
     unsafe {
         let _ = CloseClipboard();
     }
@@ -406,6 +410,30 @@ pub fn replace_with_text_and_dib(text: &str, dib: &[u8]) -> bool {
         let _ = CloseClipboard();
     }
     text_ok && dib_ok
+}
+
+fn transient_format_ids() -> &'static [u32] {
+    static IDS: OnceLock<Vec<u32>> = OnceLock::new();
+    IDS.get_or_init(|| {
+        [
+            w!("ExcludeClipboardContentFromMonitorProcessing"),
+            w!("CanIncludeInClipboardHistory"),
+            w!("CanUploadClipboardContentToCloud"),
+        ]
+        .into_iter()
+        .filter_map(|name| {
+            let id = unsafe { RegisterClipboardFormatW(name) };
+            (id != 0).then_some(id)
+        })
+        .collect()
+    })
+}
+
+fn mark_transient_clipboard() {
+    let zero = 0u32.to_le_bytes();
+    for &id in transient_format_ids() {
+        let _ = set_global_data(id, &zero);
+    }
 }
 
 fn open_clipboard() -> bool {
@@ -577,5 +605,16 @@ mod tests {
         assert!(!is_ignored_format_name("PNG"));
         assert!(!is_ignored_format_name("Rich Text Format"));
         assert!(!is_ignored_format_name(""));
+    }
+
+    #[test]
+    fn transient_markers_register_and_are_ignored_in_snapshots() {
+        let ids = transient_format_ids();
+        assert_eq!(ids.len(), 3);
+        for &id in ids {
+            assert!(id >= 0xC000);
+            assert!(is_ignored_format_name(&format_name(id)));
+        }
+        assert_eq!(0u32.to_le_bytes(), [0, 0, 0, 0]);
     }
 }
