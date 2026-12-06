@@ -224,7 +224,7 @@ thiserror = "2"
 ### Этап 0. Каркас и сборка
 **Файлы:** `Cargo.toml`, `.cargo/config.toml`, `.gitignore`, `assets/click.wav`, `README.md`, `docs/plans/2026-12-05-langswitcher-rust.md`, `src/main.rs`, `src/cli.rs`, `src/logging.rs`.
 
-- Скопировать план из `C:\Users\larik\AppData\Local\Temp\opencode\langswitcher-rust-plan.md` в `docs/plans/2026-12-05-langswitcher-rust.md` (verbatim, через `write`).
+- Скопировать план из `%TEMP%\opencode\langswitcher-rust-plan.md` в `docs/plans/2026-12-05-langswitcher-rust.md` (verbatim, через `write`).
 - `cargo init` не обязателен; создать структуру вручную через `write`.
 - `Cargo.toml`: package `lang_switcher`, `[[bin]] name = "LangSwitcher"`, edition 2024.
 - Release profile: `opt-level=3`, `lto="thin"`, `codegen-units=1`, `strip=true`, `panic="abort"`.
@@ -318,7 +318,7 @@ cargo build --release
 - Integration: selftest/hooktest/correcttest, 3 прогона.
 - Manual: Notepad, Chrome/Edge, Telegram, VS Code, Windows Terminal, Explorer, Win+R, Task Manager (elevated — ожидаемое ограничение), CS2/BeamNG borderless/fullscreen, 2 монитора, 100/125/150%, тема/акцент, автозапуск, синглтон, звук.
 - Перед integration: остановить старый `LangSwitcher.exe`, проверить `ShellExperienceHost`, сохранить раскладку/буфер, после — восстановить.
-- Тестер не правит код; scratch-скрипты в `C:\Users\larik\AppData\Local\Temp\opencode`.
+- Тестер не правит код; scratch-скрипты в `%TEMP%\opencode`.
 - Честно указывать, сколько файлов/тестов/строк реально проверено.
 
 ## 6. Риски
